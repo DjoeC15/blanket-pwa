@@ -120,6 +120,88 @@ const minutesLabel = m => (m % 60 === 0 ? `${m / 60} h` : `${m} min`);
 
 const catLabel = cat => t(cat === CUSTOM_CATEGORY ? 'cat.custom' : 'cat.' + cat);
 
+// Distance horizontale (px) au-delà de laquelle un geste tactile est un réglage.
+const SLIDER_SLOP = 8;
+
+/**
+ * Branche un curseur sans que le défilement de la page ne le dérègle.
+ *
+ * Au toucher, Chrome émet : pointerdown (ancienne valeur), input (nouvelle),
+ * puis pointercancel s'il s'agissait d'un défilement, et encore un change au
+ * lever du doigt. On retient donc la valeur touchée jusqu'à un mouvement
+ * horizontal net ou au relâchement. Souris et clavier passent directement.
+ *
+ * `--value` est le pourcentage de la plage min..max ; il est posé avant
+ * `onInput`, qui peut le remplacer.
+ */
+function bindSlider(slider, { onInput, onCommit }) {
+  let gesture = null;      // { id, x, y, value, fill, held, moved } pendant un geste tactile
+  let dirty   = false;     // une valeur transmise attend sa validation
+
+  const paint = () => {
+    const min = Number(slider.min || 0);
+    const max = Number(slider.max || 100);
+    slider.style.setProperty('--value', (Number(slider.value) - min) / (max - min) * 100 + '%');
+  };
+  const forward = () => {
+    paint();
+    dirty = true;
+    onInput?.(Number(slider.value));
+  };
+  const commit = () => {
+    if (!dirty) return;
+    dirty = false;
+    onCommit?.(Number(slider.value));
+  };
+  const release = () => {
+    if (gesture.held === null) return;
+    slider.value = gesture.held;
+    gesture.held = null;
+    forward();
+  };
+
+  slider.addEventListener('pointerdown', e => {
+    if (!e.isPrimary) return;
+    gesture = e.pointerType === 'mouse' ? null : {
+      id: e.pointerId, x: e.clientX, y: e.clientY,
+      value: slider.value, fill: slider.style.getPropertyValue('--value'),
+      held: null, moved: false,
+    };
+  });
+  slider.addEventListener('input', () => {
+    if (!gesture || gesture.moved) { forward(); return; }
+    gesture.held = slider.value;
+    slider.value = gesture.value;      // le curseur ne saute pas sous un doigt qui défile
+  });
+  slider.addEventListener('pointermove', e => {
+    if (e.pointerId !== gesture?.id || gesture.moved) return;
+    const dx = Math.abs(e.clientX - gesture.x);
+    if (dx <= SLIDER_SLOP || dx <= Math.abs(e.clientY - gesture.y)) return;
+    gesture.moved = true;
+    release();
+  });
+  slider.addEventListener('pointerup', e => {
+    if (e.pointerId !== gesture?.id) return;
+    release();
+    gesture = null;
+    // Le change natif peut manquer, la valeur ayant été réécrite ; s'il vient,
+    // `dirty` évite une seconde validation.
+    commit();
+  });
+  slider.addEventListener('pointercancel', e => {
+    if (e.pointerId !== gesture?.id) return;
+    const { value, fill, moved } = gesture;
+    gesture = null;
+    slider.value = value;
+    slider.style.setProperty('--value', fill);
+    if (moved) onInput?.(Number(value));
+    dirty = false;
+  });
+  slider.addEventListener('change', commit);
+
+  paint();
+}
+
 /** « sand_drawing-v2.mp3 » → « Sand Drawing V2 » */
 function cleanFileName(fileName) {
   const base = fileName.replace(/\.[^/.]+$/, '').replace(/[_\-.]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -294,20 +376,17 @@ class BlanketApp {
     );
     const more = row.querySelector('.row-more');
 
-    slider.style.setProperty('--value', slider.value + '%');
-    slider.addEventListener('input', () => {
-      const v = Number(slider.value);
-      slider.style.setProperty('--value', v + '%');
-      label.textContent = v + '%';
-      if (!this.states[id]) return;
-      this.states[id].volume = v / 100;
-      this.engine.setVolume(id, v / 100);
-      // Toucher le curseur d'un son éteint l'allume, comme sur l'app d'origine.
-      if (!this.states[id].active && v > 0) this._setActive(id, true);
-      const chip = this._chipLabels?.get(id);
-      if (chip) chip.textContent = v + '%';
+    bindSlider(slider, {
+      onInput: v => {
+        label.textContent = v + '%';
+        if (!this.states[id]) return;
+        this.states[id].volume = v / 100;
+        this.engine.setVolume(id, v / 100);
+        const chip = this._chipLabels?.get(id);
+        if (chip) chip.textContent = v + '%';
+      },
+      onCommit: () => this._saveSettings(),
     });
-    slider.addEventListener('change', () => this._saveSettings());
 
     this.rows[id] = { row, slider, label, glyph, name, toggle, more };
     return row;

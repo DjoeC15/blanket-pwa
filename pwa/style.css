@@ -295,6 +295,7 @@ body.scrolled .top-app-bar { height: 64px; background: var(--surface-container);
   font-weight: 400;
   overflow: hidden;
   white-space: nowrap;
+  pointer-events: none;          /* replié, il recouvre les boutons */
   transition: opacity 150ms linear;
 }
 body.scrolled .top-app-bar h1 { opacity: 0; }
@@ -412,7 +413,9 @@ body.scrolled .small-title { opacity: 1; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.sound-content .m3-slider { pointer-events: auto; margin-top: 2px; }
+.sound-content .m3-slider { margin-top: 2px; }
+/* Éteint, le curseur laisse passer le doigt vers .sound-toggle, sous lui. */
+.sound-row.active .m3-slider { pointer-events: auto; }
 .sound-row:not(.active) .m3-slider { --track-active: var(--on-surface-variant); opacity: .5; }
 .volume-label {
   position: relative;
