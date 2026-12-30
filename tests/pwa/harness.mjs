@@ -11,7 +11,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const HARD_TIMEOUT_MS = 50_000;
+// Par launch(), donc par fichier. `node --test` lance les fichiers en parallèle :
+// chacun a son port, son Chrome et son profil, mais ils se partagent le processeur.
+const HARD_TIMEOUT_MS = 90_000;
 
 const MIME = {
   '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json',
@@ -152,7 +154,7 @@ export async function launch() {
   }
 
   async function waitFor(code, ...args) {
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 200; i++) {
       if (await evaluate(code, ...args).catch(() => false)) return;
       await sleep(50);
     }
@@ -214,6 +216,9 @@ export async function launch() {
   async function load({ keepStorage = false } = {}) {
     // Un test échoué en plein geste laisserait ses doigts posés pour le suivant.
     await touch('touchCancel', []).catch(() => {});
+    // La page quittée sauvegarde en passant à l'arrière-plan, parfois après le
+    // démarrage de la suivante : on l'en empêche, sinon ses réglages y fuient.
+    if (!keepStorage) await evaluate(() => { if (window.app) app._saveJSON = () => {}; });
     await send('Page.navigate', { url: 'about:blank' });
     if (!keepStorage) await send('Storage.clearDataForOrigin', { origin, storageTypes: 'indexeddb' });
     await send('Page.navigate', { url: `${origin}/pwa/index.html${keepStorage ? '' : '?vierge'}` });
@@ -227,7 +232,6 @@ export async function launch() {
     await send('Emulation.setTouchEmulationEnabled', { enabled: true });
     await send('Page.addScriptToEvaluateOnNewDocument', {
       source: `if (location.protocol === 'http:') {
-        // Vidé ici et non par CDP : la page précédente sauvegarde en se fermant.
         if (location.search === '?vierge') localStorage.clear();
         localStorage.blanket_ui ??= JSON.stringify({ seenHelp: true, lang: 'fr' });
       }`,

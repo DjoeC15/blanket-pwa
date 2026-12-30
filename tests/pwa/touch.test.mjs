@@ -142,6 +142,29 @@ describe("curseur d'un son actif", () => {
   });
 });
 
+describe('volume changé par le code pendant que le doigt est posé', () => {
+  // Chargement d'un mix, réinitialisation : le geste avorté ne doit pas l'écraser.
+  for (const [name, dx, dy] of [['un défilement', 0, -150], ['une diagonale refusée', -60, -61]]) {
+    test(`${name} garde la nouvelle valeur`, async () => {
+      const at = await showSound('boat', true);
+      await page.touch('touchStart', [at]);
+      await sleep(50);
+      await page.evaluate(() => {
+        app.states.boat.volume = 0.3;
+        app.engine.setVolume('boat', 0.3);
+        app._renderRow('boat');
+      });
+      for (let i = 1; i <= 12; i++) {
+        await page.touch('touchMove', [{ x: at.x + dx * i / 12, y: at.y + dy * i / 12 }]);
+        await sleep(16);
+      }
+      await page.touch('touchEnd', []);
+      await page.settle();
+      assertVolume(await readSound('boat'), 30);
+    });
+  }
+});
+
 describe('second doigt sur un curseur actif', () => {
   // Un doigt posé ailleurs : celui du curseur n'est alors pas le pointeur principal.
   const resting = { x: 20, y: 640, id: 0 };

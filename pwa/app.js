@@ -179,14 +179,18 @@ function bindSlider(slider, { onInput, onCommit }) {
   const cancel = () => {
     const { value, fill, moved } = gesture;
     gesture = null;
+    // Rien n'a été transmis : la valeur affichée est la bonne, y compris si le
+    // code l'a changée entre-temps (chargement d'un mix).
+    if (!moved) return;
     settled = slider.value = value;
     slider.style.setProperty('--value', fill);
-    if (moved) onInput?.(Number(value));
+    onInput?.(Number(value));
     dirty = false;
   };
 
   slider.addEventListener('pointerdown', e => {
-    // Le pointeur principal est toujours le premier posé : rien ne peut le précéder.
+    // Premier pointeur posé de son type (doigt, souris) : ce qui resterait d'un
+    // geste précédent est périmé.
     if (e.isPrimary) { touches.clear(); gesture = null; }
     if (e.pointerType === 'mouse') return;
     touches.add(e.pointerId);
@@ -208,6 +212,9 @@ function bindSlider(slider, { onInput, onCommit }) {
     slider.value = settled;      // le curseur ne saute pas sous un doigt qui défile
   });
   slider.addEventListener('pointermove', e => {
+    // Hors du traitement d'un input, la valeur affichée est toujours légitime ;
+    // on la relit au cas où le code l'aurait changée pendant le geste.
+    settled = slider.value;
     if (e.pointerId === gesture?.id) track(e);
   });
   slider.addEventListener('pointerup', e => {
