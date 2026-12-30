@@ -10,6 +10,11 @@
  *   AudioBufferSourceNode ─┼─→ GainNode (par son) ─→ masterGain ─→ sortie
  *   AudioBufferSourceNode ─┘
  *
+ * Un son réglé (setMix) reçoit en plus, et seulement s'il en a besoin, un EQ
+ * avant son gain et un panoramique après :
+ *
+ *   source ─→ [grave ─→ médium ─→ aigu] ─→ gain ─→ [panner ─→ makeup] ─→ master
+ *
  * Chaque son est décodé UNE seule fois vers du PCM mono au sampleRate du
  * contexte, puis bouclé depuis la mémoire. Pendant la lecture il ne reste
  * qu'une lecture mémoire, une multiplication et une somme : plus aucun
@@ -33,6 +38,25 @@ const SEAM_CROSSFADE_SECONDS = 0.08;
 
 // Fondu au démarrage / à l'arrêt d'un son, pour éviter les clics.
 const FADE_SECONDS = 0.25;
+
+// Constante de temps des changements de réglage en cours de lecture.
+const RAMP_SECONDS = 0.03;
+
+// Réglages par son : panoramique de -1 (gauche) à 1 (droite), EQ en dB. Le gain
+// est limité à +6 dB : trois bandes poussées satureraient, et il n'y a pas de
+// limiteur en sortie.
+const NEUTRAL_MIX = Object.freeze({ pan: 0, low: 0, mid: 0, high: 0 });
+const MIX_LIMITS  = { pan: [-1, 1], low: [-12, 6], mid: [-12, 6], high: [-12, 6] };
+
+const EQ_BANDS = {
+  low:  { type: 'lowshelf',  frequency: 200 },
+  mid:  { type: 'peaking',   frequency: 1000, Q: 0.7 },
+  high: { type: 'highshelf', frequency: 4000 },
+};
+
+// StereoPanner répartit une source mono à puissance constante : -3 dB de chaque
+// côté au centre. Ce gain fixe les compense, pour que l'insérer ne s'entende pas.
+const PAN_MAKEUP = Math.SQRT2;
 
 // Version du format de cache PCM. À incrémenter si l'une des constantes
 // ci-dessus, le down-mix ou le format de clé changent : les entrées d'une
@@ -206,10 +230,11 @@ class AudioEngine {
       source,
       maxSeconds,
       onTrim,
-      gain:    null,
       buffer:  null,
-      node:    null,
+      voice:   null,        // lecture en cours, voir _createVoice()
+      tails:   new Set(),   // lectures arrêtées, encore en fondu
       volume:  0.5,
+      mix:     NEUTRAL_MIX,
       wanted:  false,
       loading: null,
     });
@@ -219,7 +244,7 @@ class AudioEngine {
     const entry = this.entries.get(id);
     if (!entry) return;
     this.stop(id);
-    if (entry.gain) { try { entry.gain.disconnect(); } catch (_) {} }
+    entry.tails.forEach(voice => this._releaseVoice(entry, voice));
     entry.buffer = null;
     this.entries.delete(id);
     this._cache.remove(this._cacheKey(id, entry)).catch(() => {});
@@ -237,21 +262,14 @@ class AudioEngine {
     const buffer = await this._buffer(id, entry);
     // L'utilisateur a pu désactiver le son pendant le chargement,
     // ou une lecture a déjà démarré entre-temps.
-    if (!buffer || !entry.wanted || entry.node) return;
+    if (!buffer || !entry.wanted || entry.voice) return;
 
-    const gain = this._gainFor(entry);
-    const node = this.ctx.createBufferSource();
-    node.buffer = buffer;
-    node.loop   = true;
-    node.connect(gain);
-
-    const now = this.ctx.currentTime;
-    gain.gain.cancelScheduledValues(now);
-    gain.gain.setValueAtTime(0, now);
-    gain.gain.linearRampToValueAtTime(entry.volume, now + FADE_SECONDS);
-    node.start();
-
-    entry.node = node;
+    const voice = entry.voice = this._createVoice(buffer, entry.mix);
+    const now   = this.ctx.currentTime;
+    const g     = voice.gain.gain;
+    g.setValueAtTime(0, now);
+    g.linearRampToValueAtTime(entry.volume, now + FADE_SECONDS);
+    voice.node.start();
   }
 
   stop(id) {
@@ -259,21 +277,22 @@ class AudioEngine {
     if (!entry) return;
 
     entry.wanted = false;
-    const node = entry.node;
-    if (!node || !this.ctx) return;
-    entry.node = null;
+    const voice = entry.voice;
+    if (!voice) return;
+    entry.voice = null;
+    entry.tails.add(voice);
 
     const now = this.ctx.currentTime;
-    const g   = entry.gain.gain;
+    const g   = voice.gain.gain;
     g.cancelScheduledValues(now);
     g.setValueAtTime(g.value, now);
     g.linearRampToValueAtTime(0, now + FADE_SECONDS);
 
-    node.onended = () => { try { node.disconnect(); } catch (_) {} };
-    try { node.stop(now + FADE_SECONDS + 0.05); } catch (_) {}
+    voice.node.onended = () => this._releaseVoice(entry, voice);
+    try { voice.node.stop(now + FADE_SECONDS + 0.05); } catch (_) {}
   }
 
-  isPlaying(id) { return Boolean(this.entries.get(id)?.node); }
+  isPlaying(id) { return Boolean(this.entries.get(id)?.voice); }
 
   /** Met en pause le thread audio : consommation CPU nulle. */
   async suspend() {
@@ -297,19 +316,43 @@ class AudioEngine {
     const entry = this.entries.get(id);
     if (!entry) return;
     entry.volume = volume;
-    if (entry.node && entry.gain) {
-      const now = this.ctx.currentTime;
-      entry.gain.gain.cancelScheduledValues(now);
-      entry.gain.gain.setTargetAtTime(volume, now, 0.03);
+    if (entry.voice) this._ramp(entry.voice.gain.gain, volume);
+  }
+
+  /**
+   * Panoramique et EQ d'un son. Tout champ absent ou non numérique vaut 0 :
+   * `setMix(id)` remet donc au neutre. Appelable à tout moment, même avant la
+   * création du contexte.
+   * @param {{pan?: number, low?: number, mid?: number, high?: number}} [mix]
+   */
+  setMix(id, mix) {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+
+    entry.mix = {};
+    for (const [key, [min, max]] of Object.entries(MIX_LIMITS)) {
+      const value = mix?.[key];
+      entry.mix[key] = typeof value === 'number' && !Number.isNaN(value)
+        ? Math.min(max, Math.max(min, value))
+        : NEUTRAL_MIX[key];
     }
+
+    const voice = entry.voice;
+    if (!voice) return;
+    // Les nœuds manquants sont insérés neutres, donc sans effet audible, puis
+    // rampés. Ceux devenus inutiles restent : les retirer pourrait claquer. Le
+    // prochain play() reconstruit la chaîne minimale.
+    this._insertMixNodes(voice, entry.mix);
+    if (voice.eq) {
+      for (const band in EQ_BANDS) this._ramp(voice.eq[band].gain, entry.mix[band]);
+    }
+    if (voice.panner) this._ramp(voice.panner.pan, entry.mix.pan);
   }
 
   setMasterVolume(volume) {
     this.masterVolume = volume;
     if (!this.master) return;
-    const now = this.ctx.currentTime;
-    this.master.gain.cancelScheduledValues(now);
-    this.master.gain.setTargetAtTime(volume, now, 0.03);
+    this._ramp(this.master.gain, volume);
   }
 
   /**
@@ -326,13 +369,72 @@ class AudioEngine {
     g.linearRampToValueAtTime(volume, now + seconds);
   }
 
-  _gainFor(entry) {
-    if (!entry.gain) {
-      entry.gain = this.ctx.createGain();
-      entry.gain.gain.value = 0;
-      entry.gain.connect(this.master);
+  _ramp(param, value) {
+    const now = this.ctx.currentTime;
+    param.cancelScheduledValues(now);
+    param.setTargetAtTime(value, now, RAMP_SECONDS);
+  }
+
+  // ─── Chaîne d'une lecture ──────────────────────────
+  //
+  // Chaque lecture a ses propres nœuds, gain compris : un son relancé pendant
+  // son fondu d'arrêt ne remonte pas l'ancienne lecture et ne change pas ses
+  // réglages. Tous sont déconnectés à la fin du fondu.
+
+  /** Chaîne minimale pour ces réglages, muette et non démarrée. */
+  _createVoice(buffer, mix) {
+    const node = this.ctx.createBufferSource();
+    node.buffer = buffer;
+    node.loop   = true;
+
+    const gain = this.ctx.createGain();
+    gain.gain.value = 0;
+    node.connect(gain);
+    gain.connect(this.master);
+
+    const voice = { node, gain, eq: null, panner: null, makeup: null };
+    this._insertMixNodes(voice, mix);
+    // Rien ne joue encore : les réglages s'appliquent d'emblée, sans rampe.
+    if (voice.eq) {
+      for (const band in EQ_BANDS) voice.eq[band].gain.value = mix[band];
     }
-    return entry.gain;
+    if (voice.panner) voice.panner.pan.value = mix.pan;
+    return voice;
+  }
+
+  /** Ajoute, neutres, les nœuds que ces réglages exigent et qui manquent. */
+  _insertMixNodes(voice, mix) {
+    if (!voice.eq && (mix.low || mix.mid || mix.high)) {
+      voice.eq = {};
+      for (const [band, { type, frequency, Q }] of Object.entries(EQ_BANDS)) {
+        const filter = voice.eq[band] = this.ctx.createBiquadFilter();
+        filter.type = type;
+        filter.frequency.value = frequency;
+        if (Q) filter.Q.value = Q;
+      }
+      const { low, mid, high } = voice.eq;
+      low.connect(mid);
+      mid.connect(high);
+      high.connect(voice.gain);
+      voice.node.disconnect();
+      voice.node.connect(low);
+    }
+
+    if (!voice.panner && mix.pan) {
+      voice.panner = this.ctx.createStereoPanner();
+      voice.makeup = this.ctx.createGain();
+      voice.makeup.gain.value = PAN_MAKEUP;
+      voice.panner.connect(voice.makeup);
+      voice.makeup.connect(this.master);
+      voice.gain.disconnect();
+      voice.gain.connect(voice.panner);
+    }
+  }
+
+  _releaseVoice(entry, voice) {
+    entry.tails.delete(voice);
+    const { node, gain, eq, panner, makeup } = voice;
+    for (const n of [node, ...Object.values(eq ?? {}), gain, panner, makeup]) n?.disconnect();
   }
 
   // ─── Chargement & traitement ───────────────────────
@@ -463,3 +565,4 @@ class AudioEngine {
 }
 
 window.AudioEngine = AudioEngine;
+window.NEUTRAL_MIX = NEUTRAL_MIX;

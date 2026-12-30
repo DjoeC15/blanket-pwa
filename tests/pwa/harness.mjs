@@ -111,7 +111,7 @@ export async function launch() {
     server = await startServer();
     chrome = spawn(exe, [
       '--headless=new', '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check',
-      '--mute-audio', `--user-data-dir=${profile}`, 'about:blank',
+      '--mute-audio', '--autoplay-policy=no-user-gesture-required', `--user-data-dir=${profile}`, 'about:blank',
     ], { stdio: 'ignore' });
     // Sans écouteur, un échec de lancement ferait tomber tout le processus.
     chrome.on('error', () => {});
