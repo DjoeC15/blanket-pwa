@@ -39,6 +39,39 @@ describe('en pause avec des sons sélectionnés', () => {
     assert.deepEqual(await state(), { on: ['wind'], playing: false });
   });
 
+  test('un son éteint pendant le réveil du contexte audio ne démarre pas', async () => {
+    await pauseWith('wind');
+    const result = await page.evaluate(async () => {
+      const real = app.engine.ensureContext;
+      let wake;
+      const waking = new Promise(resolve => { wake = resolve; });
+      app.engine.ensureContext = async function () { await waking; return real.call(this); };
+      const played = [];
+      app._playSound = id => played.push(id);
+      app._setActive('rain', true);
+      app._setActive('rain', false);
+      wake();
+      await new Promise(resolve => setTimeout(resolve, 200));
+      return { played, playing: app.isPlaying };
+    });
+    assert.deepEqual(result, { played: ['wind'], playing: true });
+  });
+
+  test('mettre en pause pendant ce réveil laisse l’app muette', async () => {
+    await pauseWith('wind');
+    const played = await page.evaluate(async () => {
+      const real = app.engine.ensureContext;
+      app.engine.ensureContext = async function () { await new Promise(r => setTimeout(r, 50)); return real.call(this); };
+      const played = [];
+      app._playSound = id => played.push(id);
+      app._setPlaying(true);
+      app._setPlaying(false);
+      await new Promise(resolve => setTimeout(resolve, 200));
+      return played;
+    });
+    assert.deepEqual(played, []);
+  });
+
   test('choisir un mix lance la lecture', async () => {
     await pauseWith('wind');
     await page.evaluate(() => app._loadPreset({ id: 'x', name: 'Nuit', masterVol: 0.5, sounds: { rain: { active: true, volume: 0.07 } } }));

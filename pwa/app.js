@@ -724,8 +724,6 @@ class BlanketApp {
     this.isPlaying = playing;
     this._renderPlayButton();
 
-    const active = this._activeIds();
-
     if (playing) {
       clearTimeout(this._suspendTimer);
       try {
@@ -737,10 +735,13 @@ class BlanketApp {
         this._snack(t('audioUnavailable'));
         return;
       }
+      // Pendant le réveil du contexte, la lecture a pu être remise en pause ou
+      // un son éteint : on ne lance que ce qui est encore voulu.
+      if (!this.isPlaying) return;
       if (!this.timer?.fading) this.engine.setMasterVolume(this.masterVol);
-      active.forEach(name => this._playSound(name));
+      this._activeIds().forEach(name => this._playSound(name));
     } else {
-      active.forEach(name => this._pauseSound(name));
+      this._activeIds().forEach(name => this._pauseSound(name));
       // Laisse le fondu se terminer, puis gèle le thread audio : CPU nul.
       clearTimeout(this._suspendTimer);
       this._suspendTimer = setTimeout(() => {
