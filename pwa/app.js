@@ -1705,11 +1705,14 @@ class BlanketApp {
       if (file) { this._importDialog(file); e.target.value = ''; }
     });
 
-    // Barre d'application : grande au repos, compacte dès qu'on défile.
+    // Barre d'application : grande tout en haut, compacte dès qu'on défile.
+    // La replier la raccourcit de 56 px (120 → 64 dans style.css) et peut faire
+    // reculer scrollTop d'autant ; la rouvrir peut l'avancer d'autant. L'écart
+    // entre les deux seuils doit donc dépasser 56, sinon elle bascule sans fin.
     const scroll = $('scroll');
     let scrolled = false;
     scroll.addEventListener('scroll', () => {
-      const next = scroll.scrollTop > 40;
+      const next = scroll.scrollTop > (scrolled ? 4 : 64);
       if (next !== scrolled) { scrolled = next; document.body.classList.toggle('scrolled', next); }
     }, { passive: true });
 
