@@ -373,12 +373,20 @@ describe('cycle de vie, sur le vrai contexte', () => {
           splitter.connect(analyser, channel);
           return analyser;
         });
-        await new Promise(resolve => setTimeout(resolve, 800));
-        return analysers.map(analyser => {
+        const peaks = () => analysers.map(analyser => {
           const samples = new Float32Array(analyser.fftSize);
           analyser.getFloatTimeDomainData(samples);
           return Math.max(...samples.map(Math.abs));
         });
+        // Sur un PC chargé, le son peut démarrer tard : on attend le niveau
+        // plutôt qu'un délai fixe.
+        const limit = performance.now() + 8000;
+        let levels = peaks();
+        while (levels[0] <= 0.1 && performance.now() < limit) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+          levels = peaks();
+        }
+        return levels;
       });
       await page.evaluate(() => { engine.setMix(id, { pan: -1 }); return engine.play(id); });
       const [left, right] = await run();

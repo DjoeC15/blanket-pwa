@@ -998,7 +998,10 @@ class BlanketApp {
       });
       const value = h('span.mixer-value', { 'aria-hidden': 'true' });
       bindSlider(slider, {
-        onInput: v => this._setMix(id, { ...this.states[id]?.mix, [key]: v / scale }),
+        onInput: v => {
+          this._dropResetUndo(id);
+          this._setMix(id, { ...this.states[id]?.mix, [key]: v / scale });
+        },
         onCommit: () => this._saveSettings(),
       });
       return { key, scale, slider, value, el: h('div.mixer-band', {}, h('span', { 'aria-hidden': 'true' }, t(label)), slider, value) };
@@ -1043,7 +1046,16 @@ class BlanketApp {
     const apply = mix => { this._setMix(id, mix); this._saveSettings(); };
     apply(NEUTRAL_MIX);
     this._haptic('tick');
-    this._snack(t('mixReset', { name: this._title(id) }), { action: t('undo'), onAction: () => apply(previous) });
+    const undo = () => apply(previous);
+    this._resetUndo = { id, undo };
+    this._snack(t('mixReset', { name: this._title(id) }), { action: t('undo'), onAction: undo });
+  }
+
+  /** Après un nouveau réglage du même son, annuler l'écraserait : on retire l'offre. */
+  _dropResetUndo(id) {
+    if (this._resetUndo?.id !== id || this._snackAction !== this._resetUndo.undo) return;
+    this._resetUndo = this._snackAction = null;
+    $('snackbar').classList.remove('show');
   }
 
   // ─── Mixes (presets) ───────────────────────────────

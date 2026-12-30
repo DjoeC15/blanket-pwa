@@ -185,6 +185,25 @@ describe('réglages', () => {
     assert.deepEqual(await page.evaluate(selectors => selectors.map(s => Number(document.querySelector(s).value)),
       ['low', 'mid', 'high', 'pan'].map(key => band('rain', key))), [2, 0, -4, -30]);
   });
+
+  test('un nouveau réglage après la réinitialisation retire l’annulation, qui l’écraserait', async () => {
+    await openSheet('rain');
+    await setMix('rain', { ...NEUTRAL, low: 2 });
+    await tapOn(toggle('rain'));
+    const offered = await page.evaluate((reset, slider) => {
+      document.querySelector(reset).click();
+      const shown = () => document.getElementById('snackbar').classList.contains('show') && Boolean(app._snackAction);
+      const before = shown();
+      const s = document.querySelector(slider);
+      s.value = -5;
+      s.dispatchEvent(new Event('input'));
+      s.dispatchEvent(new Event('change'));
+      document.getElementById('snackbarAction').click();
+      return [before, shown()];
+    }, resetButton('rain'), band('rain', 'high'));
+    assert.deepEqual(offered, [true, false]);
+    await assertMix('rain', { ...NEUTRAL, high: -5 });
+  });
 });
 
 describe('volume', () => {
