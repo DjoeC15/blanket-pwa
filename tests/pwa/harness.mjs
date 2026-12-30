@@ -173,7 +173,26 @@ export async function launch() {
       }
     }
     await touch('touchEnd', []);
-    await sleep(350);            // laisse passer le clic et l'inertie
+    await settle();
+  }
+
+  /**
+   * Attend que l'écran soit au repos : ni animation en cours, ni défilement.
+   * Le délai minimal laisse arriver le clic, émis après le lever du doigt.
+   */
+  async function settle() {
+    await sleep(80);
+    await evaluate(async () => {
+      const scroll = document.getElementById('scroll');
+      const moving = () => document.getAnimations().some(a =>
+        a.playState === 'running' && a.effect.getComputedTiming().endTime !== Infinity);
+      let last = null;
+      for (let still = 0, frames = 0; still < 5 && frames < 180; frames++) {
+        await new Promise(requestAnimationFrame);
+        still = scroll.scrollTop === last && !moving() ? still + 1 : 0;
+        last = scroll.scrollTop;
+      }
+    });
   }
 
   const tap = (x, y) => swipe(x, y, 0, 0);
@@ -193,10 +212,13 @@ export async function launch() {
 
   /** (Re)charge l'app et attend la fin de l'initialisation ; `keepStorage` garde les réglages. */
   async function load({ keepStorage = false } = {}) {
+    // Un test échoué en plein geste laisserait ses doigts posés pour le suivant.
+    await touch('touchCancel', []).catch(() => {});
     await send('Page.navigate', { url: 'about:blank' });
     if (!keepStorage) await send('Storage.clearDataForOrigin', { origin, storageTypes: 'indexeddb' });
     await send('Page.navigate', { url: `${origin}/pwa/index.html${keepStorage ? '' : '?vierge'}` });
-    await waitFor(() => !!window.app && !document.getElementById('splash'));
+    // L'écran de chargement s'efface en 400 ms, mais ne capte déjà plus le doigt.
+    await waitFor(() => !!window.app && !document.querySelector('.splash:not(.done)'));
   }
 
   try {
@@ -215,5 +237,5 @@ export async function launch() {
     throw e;
   }
 
-  return { send, evaluate, waitFor, touch, swipe, tap, key, mouse, load, close };
+  return { send, evaluate, waitFor, touch, settle, swipe, tap, key, mouse, load, close };
 }

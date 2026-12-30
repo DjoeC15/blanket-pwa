@@ -120,7 +120,7 @@ const minutesLabel = m => (m % 60 === 0 ? `${m / 60} h` : `${m} min`);
 
 const catLabel = cat => t(cat === CUSTOM_CATEGORY ? 'cat.custom' : 'cat.' + cat);
 
-// Distance horizontale (px) au-delà de laquelle un geste tactile est un réglage.
+// Distance (px) au-delà de laquelle un geste tactile n'est plus un appui.
 const SLIDER_SLOP = 8;
 
 /**
@@ -129,13 +129,17 @@ const SLIDER_SLOP = 8;
  * Au toucher, Chrome émet : pointerdown (ancienne valeur), input (nouvelle),
  * puis pointercancel s'il s'agissait d'un défilement, et encore un change au
  * lever du doigt. On retient donc la valeur touchée jusqu'à un mouvement
- * horizontal net ou au relâchement. Souris et clavier passent directement.
+ * horizontal net ou au relâchement. Un geste surtout vertical est un défilement
+ * avorté, même sans pointercancel (petit mouvement, second doigt posé) : il est
+ * annulé au relâchement. Souris et clavier passent directement.
  *
  * `--value` est le pourcentage de la plage min..max ; il est posé avant
  * `onInput`, qui peut le remplacer.
  */
 function bindSlider(slider, { onInput, onCommit }) {
-  let gesture = null;      // { id, x, y, value, fill, held, moved } pendant un geste tactile
+  const touches = new Set();   // doigts posés sur le curseur
+  let gesture = null;      // { id, x, y, value, fill, held, moved, scrolled } du premier doigt
+  let settled = null;      // dernière valeur légitime, rétablie sur un input refusé
   let dirty   = false;     // une valeur transmise attend sa validation
 
   const paint = () => {
@@ -146,6 +150,7 @@ function bindSlider(slider, { onInput, onCommit }) {
   const forward = () => {
     paint();
     dirty = true;
+    settled = slider.value;
     onInput?.(Number(slider.value));
   };
   const commit = () => {
@@ -160,28 +165,56 @@ function bindSlider(slider, { onInput, onCommit }) {
     forward();
   };
 
+  const track = e => {
+    if (gesture.moved) return;
+    const dx = Math.abs(e.clientX - gesture.x);
+    const dy = Math.abs(e.clientY - gesture.y);
+    if (dx > SLIDER_SLOP && dx > dy) {
+      gesture.moved = true;
+      release();
+    } else if (dy > SLIDER_SLOP) {
+      gesture.scrolled = true;
+    }
+  };
+  const cancel = () => {
+    const { value, fill, moved } = gesture;
+    gesture = null;
+    settled = slider.value = value;
+    slider.style.setProperty('--value', fill);
+    if (moved) onInput?.(Number(value));
+    dirty = false;
+  };
+
   slider.addEventListener('pointerdown', e => {
-    if (!e.isPrimary) return;
-    gesture = e.pointerType === 'mouse' ? null : {
+    // Le pointeur principal est toujours le premier posé : rien ne peut le précéder.
+    if (e.isPrimary) { touches.clear(); gesture = null; }
+    if (e.pointerType === 'mouse') return;
+    touches.add(e.pointerId);
+    if (touches.size > 1) return;
+    settled = slider.value;
+    gesture = {
       id: e.pointerId, x: e.clientX, y: e.clientY,
       value: slider.value, fill: slider.style.getPropertyValue('--value'),
-      held: null, moved: false,
+      held: null, moved: false, scrolled: false,
     };
   });
   slider.addEventListener('input', () => {
-    if (!gesture || gesture.moved) { forward(); return; }
-    gesture.held = slider.value;
-    slider.value = gesture.value;      // le curseur ne saute pas sous un doigt qui défile
+    if (!touches.size) { forward(); return; }
+    // À plusieurs doigts, rien ne dit lequel Chrome suit : on ne bouge plus.
+    if (gesture && touches.size === 1) {
+      if (gesture.moved) { forward(); return; }
+      gesture.held = slider.value;
+    }
+    slider.value = settled;      // le curseur ne saute pas sous un doigt qui défile
   });
   slider.addEventListener('pointermove', e => {
-    if (e.pointerId !== gesture?.id || gesture.moved) return;
-    const dx = Math.abs(e.clientX - gesture.x);
-    if (dx <= SLIDER_SLOP || dx <= Math.abs(e.clientY - gesture.y)) return;
-    gesture.moved = true;
-    release();
+    if (e.pointerId === gesture?.id) track(e);
   });
   slider.addEventListener('pointerup', e => {
+    touches.delete(e.pointerId);
     if (e.pointerId !== gesture?.id) return;
+    track(e);
+    if (gesture.scrolled && !gesture.moved) { cancel(); return; }
     release();
     gesture = null;
     // Le change natif peut manquer, la valeur ayant été réécrite ; s'il vient,
@@ -189,13 +222,8 @@ function bindSlider(slider, { onInput, onCommit }) {
     commit();
   });
   slider.addEventListener('pointercancel', e => {
-    if (e.pointerId !== gesture?.id) return;
-    const { value, fill, moved } = gesture;
-    gesture = null;
-    slider.value = value;
-    slider.style.setProperty('--value', fill);
-    if (moved) onInput?.(Number(value));
-    dirty = false;
+    touches.delete(e.pointerId);
+    if (e.pointerId === gesture?.id) cancel();
   });
   slider.addEventListener('change', commit);
 

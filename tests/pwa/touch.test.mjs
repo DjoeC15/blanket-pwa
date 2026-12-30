@@ -20,7 +20,7 @@ async function showSound(id, active) {
     if (app.states[id].active !== active) app._setActive(id, active);
     app.rows[id].row.scrollIntoView({ block: 'center' });
   }, id, active);
-  await sleep(350);              // repli de la barre du haut
+  await page.settle();           // repli de la barre du haut
   return page.evaluate(id => {
     const r = app.rows[id].slider.getBoundingClientRect();
     return { x: r.x + r.width * 0.75, y: r.y + r.height / 2 };
@@ -142,6 +142,48 @@ describe("curseur d'un son actif", () => {
   });
 });
 
+describe('second doigt sur un curseur actif', () => {
+  // Un doigt posé ailleurs : celui du curseur n'est alors pas le pointeur principal.
+  const resting = { x: 20, y: 640, id: 0 };
+
+  for (const [name, dy] of [['un simple contact', 0], ['un mouvement vertical', -120]]) {
+    test(`${name} ne transmet rien`, async () => {
+      const at = await showSound('boat', true);
+      const before = await readSound('boat');
+      assertVolume(before, 50);
+      await page.touch('touchStart', [resting]);
+      await page.touch('touchStart', [resting, { ...at, id: 1 }]);
+      await sleep(50);
+      assert.deepEqual(await readSound('boat'), before, 'au contact');
+      if (!dy) { await page.touch('touchCancel', []); await page.settle(); return; }
+      for (let i = 1; i <= 8; i++) {
+        await page.touch('touchMove', [resting, { x: at.x, y: at.y + dy * i / 8, id: 1 }]);
+        await sleep(16);
+      }
+      assert.deepEqual(await readSound('boat'), before, 'pendant le mouvement');
+      await page.touch('touchEnd', []);
+      await page.settle();
+      assert.deepEqual(await readSound('boat'), before, 'au relâchement');
+    });
+  }
+
+  test('il peut quand même régler le volume horizontalement', async () => {
+    const at = await showSound('boat', true);
+    await page.touch('touchStart', [resting]);
+    await page.touch('touchStart', [resting, { ...at, id: 1 }]);
+    for (let i = 1; i <= 8; i++) {
+      await page.touch('touchMove', [resting, { x: at.x - i * 12, y: at.y, id: 1 }]);
+      await sleep(16);
+    }
+    await page.touch('touchEnd', []);
+    await page.settle();
+    const sound = await readSound('boat');
+    assert.ok(sound.slider < 40, `volume final ${sound.slider}`);
+    assertVolume(sound, sound.slider);
+    assert.equal(sound.saved, sound.volume);
+  });
+});
+
 describe('bindSlider', () => {
   /** Curseur isolé -100..100 dans la zone qui défile ; ses appels vont dans window.calls. */
   async function mountSlider() {
@@ -210,6 +252,63 @@ describe('bindSlider', () => {
     assert.ok(calls.every(([kind]) => kind === 'input'), 'rien ne doit être validé');
   });
 
+  test('mouvement vertical de 12 px puis relâchement : défilement avorté, rien ne change', async () => {
+    const { x, y } = await mountSlider();
+    await page.swipe(x, y, 0, -12);
+    assert.deepEqual(await read(), { value: 0, fill: '50%', calls: [] });
+  });
+
+  test('un tremblement de 4 px reste un appui', async () => {
+    const { x, y } = await mountSlider();
+    await page.swipe(x, y, 1, -4);
+    const { value, calls } = await read();
+    assert.ok(Math.abs(value - 50) <= 3, `valeur ${value}`);
+    assert.deepEqual(calls, [['input', value], ['commit', value]]);
+  });
+
+  test('deux doigts sur le même curseur : le second ne transmet rien, même resté seul', async () => {
+    const { x, y } = await mountSlider();
+    const first = { x, y, id: 0 }, second = { x: x - 150, y, id: 1 };
+    await page.touch('touchStart', [first]);
+    await page.touch('touchStart', [first, second]);
+    for (let i = 1; i <= 4; i++) {
+      await page.touch('touchMove', [first, { ...second, x: second.x + i * 6 }]);
+      await sleep(16);
+    }
+    assert.deepEqual((await read()).calls, []);
+    await page.touch('touchEnd', [first]);      // seul le premier se lève
+    await sleep(50);
+    const { value, calls } = await read();
+    assert.ok(Math.abs(value - 50) <= 2, `valeur ${value}`);
+    assert.deepEqual(calls, [['input', value], ['commit', value]]);
+    for (let i = 5; i <= 12; i++) {
+      await page.touch('touchMove', [{ ...second, x: second.x + i * 6 }]);
+      await sleep(16);
+    }
+    await page.touch('touchEnd', []);
+    await page.settle();
+    const after = await read();
+    assert.equal(after.value, value);
+    assert.deepEqual(after.calls, calls);
+  });
+
+  test('second doigt sur un curseur déjà à la valeur du premier : rien ne bouge', async () => {
+    // Dans ce cas Chrome suit le second doigt et émet des input à sa position.
+    const { x, y } = await mountSlider();
+    await page.tap(x, y);
+    const settled = await read();
+    const first = { x, y, id: 0 }, second = { x: x - 150, y, id: 1 };
+    await page.touch('touchStart', [first]);
+    await page.touch('touchStart', [first, second]);
+    for (let i = 1; i <= 8; i++) {
+      await page.touch('touchMove', [first, { ...second, x: second.x + i * 6 }]);
+      await sleep(16);
+    }
+    await page.touch('touchEnd', []);
+    await page.settle();
+    assert.deepEqual(await read(), settled);
+  });
+
   test('un change tardif après annulation ne valide rien, et le geste suivant marche', async () => {
     const { x, y } = await mountSlider();
     await page.swipe(x, y, 0, -120);
@@ -218,7 +317,7 @@ describe('bindSlider', () => {
       document.getElementById('scroll').scrollTop = 0;
     });
     assert.deepEqual((await read()).calls, []);
-    await sleep(350);
+    await page.settle();
     await page.tap(x, y);
     assert.deepEqual((await read()).calls.map(([kind]) => kind), ['input', 'commit']);
   });
