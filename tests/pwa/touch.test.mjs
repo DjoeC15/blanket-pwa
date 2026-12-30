@@ -44,13 +44,16 @@ const readSound = id => page.evaluate(id => {
 const scrollTop = () => page.evaluate(() => document.getElementById('scroll').scrollTop);
 const activeIds = () => page.evaluate(() => app._activeIds());
 
+/** Gain attendu pour une position de curseur : les pourcentages suivent sa racine. */
+const gainAt = percent => (percent / 100) ** 2;
+
 /** Tous les affichages et le moteur doivent raconter la même chose. */
 function assertVolume(sound, percent) {
   assert.equal(sound.slider, percent);
   assert.equal(sound.fill, percent + '%');
   assert.equal(sound.label, percent + '%');
-  assert.equal(sound.volume, percent / 100);
-  assert.equal(sound.engine, percent / 100);
+  assert.equal(sound.volume, gainAt(percent));
+  assert.equal(sound.engine, gainAt(percent));
 }
 
 describe('barre du haut', () => {
@@ -102,7 +105,7 @@ describe("curseur d'un son éteint", () => {
     const sound = await readSound('boat');
     assert.equal(sound.active, false);
     assertVolume(sound, 52);
-    assert.equal(sound.saved, 0.52);
+    assert.equal(sound.saved, gainAt(52));
   });
 });
 
@@ -127,7 +130,7 @@ describe("curseur d'un son actif", () => {
     assert.equal(sound.active, true);
     assertVolume(sound, 75);
     assert.equal(sound.chip, '75%');
-    assert.equal(sound.saved, 0.75);
+    assert.equal(sound.saved, gainAt(75));
   });
 
   test('un glissement horizontal règle le volume en continu et le sauvegarde', async () => {
@@ -150,8 +153,8 @@ describe('volume changé par le code pendant que le doigt est posé', () => {
       await page.touch('touchStart', [at]);
       await sleep(50);
       await page.evaluate(() => {
-        app.states.boat.volume = 0.3;
-        app.engine.setVolume('boat', 0.3);
+        app.states.boat.volume = 0.3 ** 2;
+        app.engine.setVolume('boat', 0.3 ** 2);
         app._renderRow('boat');
       });
       for (let i = 1; i <= 12; i++) {

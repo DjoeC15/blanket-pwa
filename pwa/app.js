@@ -154,6 +154,16 @@ function paintSlider(slider) {
   slider.style.setProperty('--value', (Number(slider.value) - min) * 100 / (max - min) + '%');
 }
 
+// Les volumes sont stockés et joués en gain linéaire (0..1), mais l'oreille est
+// logarithmique : un curseur linéaire entasse tous les niveaux discrets dans ses
+// premiers pour cent. Le curseur et les pourcentages suivent donc la racine du
+// gain. Seul l'affichage change : les mix enregistrés sonnent comme avant.
+const volumeToPercent = volume  => Math.round(Math.sqrt(volume) * 100);
+const percentToVolume = percent => (percent / 100) ** 2;
+
+// Volume d'un son jamais réglé : le milieu du curseur.
+const DEFAULT_VOLUME = percentToVolume(50);
+
 // Distance (px) au-delà de laquelle un geste tactile n'est plus un appui.
 const SLIDER_SLOP = 8;
 
@@ -341,7 +351,7 @@ class BlanketApp {
     // Async : sons perso, état restauré, police d'icônes — puis on lève l'écran
     // de chargement (et le splash natif, retenu jusque-là).
     Promise.all([
-      this._loadCustomSounds().then(() => this._restoreSettings()),
+      this._loadCustomSounds().then(() => this._restoreSettings()).finally(() => { this._restored = true; }),
       this._iconFontReady(),
     ]).finally(() => this._reveal());
   }
@@ -351,7 +361,7 @@ class BlanketApp {
   _initAudio() {
     this.engine.setMasterVolume(this.masterVol);
     SOUNDS.forEach(({ name, icon, category }) => {
-      this.states[name] = { active: false, volume: 0.5, mix: normalizeMix() };
+      this.states[name] = { active: false, volume: DEFAULT_VOLUME, mix: normalizeMix() };
       this.meta[name]   = { icon, category, custom: false };
       this.engine.register(name, { url: SOUND_PATH + name + '.ogg' });
     });
@@ -420,10 +430,10 @@ class BlanketApp {
     const glyph  = icon(iconName);
     const name   = h('div.sound-name', {}, title);
     const slider = h('input.m3-slider', {
-      type: 'range', min: '0', max: '100', value: String(Math.round(state.volume * 100)),
+      type: 'range', min: '0', max: '100', value: String(volumeToPercent(state.volume)),
       'aria-label': t('volumeOf', { name: title }),
     });
-    const label  = h('span.volume-label', {}, `${Math.round(state.volume * 100)}%`);
+    const label  = h('span.volume-label', {}, `${volumeToPercent(state.volume)}%`);
     const toggle = h('button.sound-toggle.pressable', {
       'aria-label': title, 'aria-pressed': 'false',
       onclick: () => this._toggleSound(id),
@@ -462,14 +472,15 @@ class BlanketApp {
 
   _setVolume(id, percent) {
     if (!this.states[id]) return;
-    this.states[id].volume = percent / 100;
-    this.engine.setVolume(id, percent / 100);
+    const volume = percentToVolume(percent);
+    this.states[id].volume = volume;
+    this.engine.setVolume(id, volume);
     this._paintVolume(id);
   }
 
   /** Le volume s'affiche sur la ligne, sur la pastille et dans la feuille de réglage. */
   _paintVolume(id) {
-    const v = Math.round(this.states[id].volume * 100);
+    const v = volumeToPercent(this.states[id].volume);
     const text = v + '%';
     for (const shown of [this.rows[id], this._mixer?.rows.get(id)]) {
       if (!shown) continue;
@@ -493,7 +504,7 @@ class BlanketApp {
       return;
     }
     active.forEach(id => {
-      const pct = h('b', {}, Math.round(this.states[id].volume * 100) + '%');
+      const pct = h('b', {}, volumeToPercent(this.states[id].volume) + '%');
       this._chipLabels.set(id, pct);
       wrap.appendChild(h('button.chip.input-chip.pressable', {
         'aria-label': t('stopSound', { name: this._title(id) }),
@@ -506,6 +517,7 @@ class BlanketApp {
     this.filter = cat;
     document.querySelectorAll('#filters .chip').forEach(chip => {
       chip.classList.toggle('selected', chip.dataset.filter === cat);
+      chip.setAttribute('aria-pressed', String(chip.dataset.filter === cat));
     });
     document.querySelectorAll('.sound-group').forEach(group => {
       group.classList.toggle('filtered-out', cat !== 'All' && group.dataset.category !== cat);
@@ -527,7 +539,7 @@ class BlanketApp {
     const { id, name, blob } = record;
     const iconName = record.icon || 'music_note';
     this.custom.set(id, { ...record, icon: iconName });
-    this.states[id] = { active: false, volume: 0.5, mix: normalizeMix() };
+    this.states[id] = { active: false, volume: DEFAULT_VOLUME, mix: normalizeMix() };
     this.meta[id]   = { title: name, icon: iconName, category: CUSTOM_CATEGORY, custom: true };
     this.engine.register(id, { blob }, {
       maxSeconds: CUSTOM_MAX_SECONDS,
@@ -681,14 +693,13 @@ class BlanketApp {
   _setActive(name, active) {
     const state = this.states[name];
     if (!state || state.active === active) return;
-    const wasSilent = !this._activeIds().length;
     state.active = active;
     this.activePreset = null;
 
     if (active) {
-      // « Tap a sound to start » : le premier son lancé démarre la lecture.
+      // Allumer un son, c'est vouloir l'entendre : en pause, la lecture repart.
       if (this.isPlaying) this._playSound(name);
-      else if (wasSilent) this._setPlaying(true);
+      else this._setPlaying(true);
     } else {
       this._pauseSound(name);
       if (this.isPlaying && !this._activeIds().length) this._setPlaying(false);
@@ -746,6 +757,9 @@ class BlanketApp {
     btn.classList.toggle('playing', this.isPlaying);
     btn.setAttribute('aria-label', t(this.isPlaying ? 'pause' : 'play'));
     $('playIcon').textContent = this.isPlaying ? 'pause' : 'play_arrow';
+    const label = $('activeLabel');
+    label.dataset.i18n = this.isPlaying ? 'nowPlaying' : 'selection';
+    label.textContent = t(label.dataset.i18n);
   }
 
   _togglePlay() {
@@ -777,6 +791,7 @@ class BlanketApp {
     }
     this.timer.endAt += minutes * 60000;
     this._tickTimer();
+    this._paintTimerEnd?.();
   }
 
   _cancelTimer(silent = false) {
@@ -831,17 +846,22 @@ class BlanketApp {
       if (this.timer) {
         const clock = h('strong', {}, formatDuration(this.timer.endAt - Date.now()));
         this._timerSheetClock = clock;
-        const at = new Date(this.timer.endAt).toLocaleTimeString(currentLang, { hour: '2-digit', minute: '2-digit' });
+        const end = h('small');
+        this._paintTimerEnd = () => {
+          const at = new Date(this.timer.endAt).toLocaleTimeString(currentLang, { hour: '2-digit', minute: '2-digit' });
+          end.textContent = t('stopsAt', { time: at }) + (this.timer.fade ? ' · ' + t('fadesOut') : '');
+        };
+        this._paintTimerEnd();
         body.append(
           h('div.timer-status', {}, icon('bedtime', true),
-            h('div', {}, clock, h('small', {}, t('stopsAt', { time: at }) + (this.timer.fade ? ' · ' + t('fadesOut') : '')))),
+            h('div', {}, clock, end)),
           h('div.sheet-actions', {},
             h('button.outlined-button.wide.pressable', { onclick: () => { this._extendTimer(15); this._haptic('tick'); } },
               icon('more_time'), t('add15')),
             h('button.filled-button.wide.pressable', { onclick: () => { this._cancelTimer(); close(); } },
               icon('timer_off'), t('turnOffTimer'))),
         );
-        return () => { this._timerSheetClock = null; };
+        return () => { this._timerSheetClock = this._paintTimerEnd = null; };
       }
 
       let minutes = this.ui.timerMinutes;
@@ -854,8 +874,10 @@ class BlanketApp {
 
       const chips = h('div.choice-grid', { role: 'radiogroup' });
       const select = (chip, value) => {
-        chips.querySelectorAll('.selected').forEach(c => c.classList.remove('selected'));
-        chip.classList.add('selected');
+        [...chips.children].forEach(c => {
+          c.classList.toggle('selected', c === chip);
+          c.setAttribute('aria-checked', String(c === chip));
+        });
         customField.classList.toggle('hidden', value !== 'custom');
         if (value === 'custom') { customInput.focus(); customInput.select(); }
         else minutes = value;
@@ -863,7 +885,7 @@ class BlanketApp {
       };
       [...TIMER_CHOICES, 'custom'].forEach(value => {
         const selected = value === 'custom' ? isCustom : value === minutes;
-        const chip = h('button.chip.pressable' + (selected ? '.selected' : ''), { role: 'radio' },
+        const chip = h('button.chip.pressable' + (selected ? '.selected' : ''), { role: 'radio', 'aria-checked': String(selected) },
           icon('check'), value === 'custom' ? t('custom') : minutesLabel(value));
         chip.addEventListener('click', () => select(chip, value));
         chips.appendChild(chip);
@@ -941,7 +963,7 @@ class BlanketApp {
 
   _makeMixerRow(id) {
     const title = this._title(id);
-    const volume = Math.round(this.states[id].volume * 100);
+    const volume = volumeToPercent(this.states[id].volume);
     const summary = h('div.mixer-summary');
     const toggle  = h('button.text-button.pressable', {
       'aria-expanded': 'false',
@@ -1156,13 +1178,24 @@ class BlanketApp {
 
   _overwriteMix(preset) {
     if (!this._activeIds().length) { this._snack(t('turnOnFirst')); return; }
+    const { sounds, masterVol, usedAt } = preset;
+    const activePreset = this.activePreset;
     preset.sounds = this._currentSounds();
     preset.masterVol = this.masterVol;
     preset.usedAt = Date.now();
     this.activePreset = preset.id;
     this._saveJSON(PRESETS_KEY, this.presets);
     this._renderMixes();
-    this._snack(t('mixUpdated', { name: preset.name }));
+    this._snack(t('mixUpdated', { name: preset.name }), {
+      action: t('undo'),
+      onAction: () => {
+        Object.assign(preset, { sounds, masterVol, usedAt });
+        this.activePreset = activePreset;
+        this._saveJSON(PRESETS_KEY, this.presets);
+        this._saveSettings();
+        this._renderMixes();
+      },
+    });
   }
 
   _loadPreset(preset) {
@@ -1170,7 +1203,6 @@ class BlanketApp {
     this._renderMaster();
     if (!this.timer?.fading) this.engine.setMasterVolume(this.masterVol);
 
-    const wasSilent = !this._activeIds().length;
     Object.keys(this.states).forEach(name => {
       const wanted = preset.sounds?.[name];
       const s = this.states[name];
@@ -1193,8 +1225,8 @@ class BlanketApp {
     this._afterStateChange();
     this._haptic('confirm');
     this._snack(t('mixApplied', { name: preset.name }));
-    // Appliquer un mix est un geste utilisateur : on lance la lecture si rien ne jouait.
-    if (!this.isPlaying && wasSilent && this._activeIds().length) this._setPlaying(true);
+    // Appliquer un mix est un geste utilisateur : on lance la lecture, même en pause.
+    if (!this.isPlaying && this._activeIds().length) this._setPlaying(true);
   }
 
   _deletePreset(preset) {
@@ -1600,7 +1632,7 @@ class BlanketApp {
     return { ...layer, buttons, close: layer.close };
   }
 
-  _textDialog({ title, label, value, action = 'Save', onSave }) {
+  _textDialog({ title, label, value, action = t('save'), onSave }) {
     const input = h('input', { type: 'text', value, maxlength: '40', autocomplete: 'off', enterkeyhint: 'done' });
     const dlg = this._dialog({
       title,
@@ -1720,7 +1752,7 @@ class BlanketApp {
   // ─── Pont natif (APK Android) ───────────────────────
 
   _activeTitles() {
-    return this._activeIds().map(id => this.meta[id]?.title || id);
+    return this._activeIds().map(id => this._title(id));
   }
 
   /**
@@ -1812,6 +1844,8 @@ class BlanketApp {
   // ─── Persistance ───────────────────────────────────
 
   _saveSettings() {
+    // Quitter l'app avant la fin du chargement écraserait tout par les défauts.
+    if (!this._restored) return;
     this._saveJSON(SETTINGS_KEY, {
       isPlaying: this.isPlaying,
       masterVol: this.masterVol,
@@ -1844,7 +1878,7 @@ class BlanketApp {
 
   _renderMaster() {
     const el = $('masterVolume');
-    const v = Math.round(this.masterVol * 100);
+    const v = volumeToPercent(this.masterVol);
     el.value = v;
     el.style.setProperty('--value', v + '%');
     $('masterIcon').textContent = v === 0 ? 'volume_off' : v < 40 ? 'volume_down' : 'volume_up';
@@ -1902,7 +1936,7 @@ class BlanketApp {
 
     const master = $('masterVolume');
     master.addEventListener('input', () => {
-      this.masterVol = master.value / 100;
+      this.masterVol = percentToVolume(master.value);
       this._renderMaster();
       if (this.timer?.fading) return;          // le fondu du minuteur garde la main
       this.engine.setMasterVolume(this.masterVol);

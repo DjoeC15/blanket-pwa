@@ -175,7 +175,7 @@ describe('réglages', () => {
     assert.equal(await disabled(), true);
     assert.equal(await page.evaluate(s => document.activeElement === document.querySelector(s), toggle('rain')), true);
     assert.deepEqual(await page.evaluate(s => [app.states.rain.volume, Number(document.querySelector(s).value)],
-      band('rain', 'high')), [0.7, 0]);
+      band('rain', 'high')), [0.7 ** 2, 0]);
     assert.equal((await read('rain')).summary, '');
 
     await page.settle();
@@ -218,15 +218,15 @@ describe('volume', () => {
       saved: JSON.parse(localStorage.blanket_settings).sounds.rain.volume,
     };
   });
-  const all = v => ({ home: `${v} ${v}% ${v}%`, sheet: `${v} ${v}% ${v}%`, chip: `${v}%`, engine: v / 100, saved: v / 100 });
+  const all = v => ({ home: `${v} ${v}% ${v}%`, sheet: `${v} ${v}% ${v}%`, chip: `${v}%`, engine: (v / 100) ** 2, saved: (v / 100) ** 2 });
 
   test('la feuille, la ligne et la pastille restent synchronisées dans les deux sens', async () => {
     await openSheet('rain');
     assert.deepEqual(await volumes(), all(50));
     await tapOn(`${row('rain')} .mixer-volume`, 0.8);
     const { engine } = await volumes();
-    assert.ok(engine > 0.7, `volume ${engine}`);
-    assert.deepEqual(await volumes(), all(Math.round(engine * 100)));
+    assert.ok(engine > 0.5, `volume ${engine}`);
+    assert.deepEqual(await volumes(), all(Math.round(Math.sqrt(engine) * 100)));
 
     await page.evaluate(() => app.rows.rain.slider.focus());
     await page.key('Home');
@@ -276,8 +276,8 @@ describe('sauvegarde', () => {
     const { states, master, presets } = await page.evaluate(() =>
       ({ states: app._currentSounds(), master: app.masterVol, presets: app.presets }));
     assert.deepEqual(states.rain, { active: true, volume: 0.4, mix: NEUTRAL });
-    assert.deepEqual(states.storm, { active: false, volume: 0.5, mix: NEUTRAL });
-    assert.deepEqual(states.wind, { active: true, volume: 0.5, mix: NEUTRAL });
+    assert.deepEqual(states.storm, { active: false, volume: 0.25, mix: NEUTRAL });
+    assert.deepEqual(states.wind, { active: true, volume: 0.25, mix: NEUTRAL });
     assert.deepEqual(states.waves, { active: true, volume: 0, mix: { ...NEUTRAL, pan: 1, high: -12 } });
     assert.equal(states.inconnu, undefined);
     assert.deepEqual([master, presets], [0.8, []]);

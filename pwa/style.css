@@ -328,7 +328,7 @@ body.scrolled .small-title { opacity: 1; }
 
 .chip {
   flex: none;
-  height: 32px;
+  height: 40px;
   border-radius: 8px;
   border: 1px solid var(--outline-variant);
   padding: 0 16px;
@@ -524,10 +524,12 @@ body.scrolled .small-title { opacity: 1; }
 .master { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
 .master > .icon { color: var(--on-surface-variant); }
 .master-track { position: relative; flex: 1; min-width: 0; }
+.master-track .m3-slider { height: 48px; }
 .timer-label {
   position: absolute;
   left: 0;
-  top: -16px;
+  top: -6px;
+  pointer-events: none;
   font-size: 11px;
   font-weight: 500;
   letter-spacing: .5px;
@@ -727,7 +729,7 @@ body.scrolled .small-title { opacity: 1; }
 .picked-file strong { font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .picked-file small { font-size: 12px; color: var(--on-surface-variant); }
 .dialog-label { margin: 20px 0 8px; font-size: 14px; font-weight: 500; color: var(--on-surface-variant); }
-.icon-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 4px; justify-items: center; }
+.icon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); gap: 4px; justify-items: center; }
 .icon-grid button { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 50%; color: var(--on-surface-variant); transition: border-radius 200ms var(--ease); }
 .icon-grid button.selected { background: var(--primary-container); color: var(--on-primary-container); border-radius: 12px; }
 
@@ -886,14 +888,16 @@ body.scrolled .small-title { opacity: 1; }
 
 .segmented {
   display: flex;
+  flex-wrap: wrap;
   margin: 4px 16px 12px 56px;
   border: 1px solid var(--outline);
   border-radius: 20px;
   overflow: hidden;
 }
 .segmented button {
-  flex: 1;
-  height: 40px;
+  flex: 1 1 auto;
+  min-height: 40px;
+  padding: 0 8px;
   display: flex;
   align-items: center;
   justify-content: center;
