@@ -264,6 +264,50 @@ describe('transitions', () => {
     assert.ok(result.jump < 0.03, `saut de ${result.jump}`);
   });
 
+  // Une rampe interrompue repart de sa valeur courante, pas de son point de départ.
+  // Crêtes par tranche de 2 ms (deux périodes à 1 kHz), de l'action à la fin.
+  const envelope = (steps, from) => page.evaluate(async (steps, from) => {
+    const [left] = await lab.render([1000], 1.9, steps.map(([at, method, ...args]) => [at, (engine, id) =>
+      engine[method](...args.map(arg => (arg === '$id' ? id : arg)))]));
+    const peaks = [];
+    for (let at = from; at < 1.8; at += 0.002) peaks.push(lab.peak(left, at, at + 0.002));
+    return peaks;
+  }, steps, from);
+  const PLAY = [0, 'play', '$id'];
+
+  /** L'enveloppe monte de `start` à `end` sans jamais redescendre ni sauter. */
+  function assertRise(peaks, start, end) {
+    near(peaks[0], start, 0.012, 'départ');
+    near(peaks.at(-1), end, 0.001, 'arrivée');
+    peaks.reduce((previous, value, i) => {
+      assert.ok(value > previous - 0.0005, `creux à ${i * 2} ms : ${previous} puis ${value}`);
+      assert.ok(value < previous + 0.012, `saut à ${i * 2} ms : ${previous} puis ${value}`);
+      return value;
+    });
+  }
+
+  test('changer le volume atteint une lecture en cours', async () => {
+    const peaks = await envelope([PLAY, [0.8, 'setVolume', '$id', 0.4]], 0.7);
+    near(peaks[0], 0.1, 0.001, 'avant');
+    near(peaks.at(-1), 0.04, 0.001, 'après');
+  });
+
+  test('changer le volume pendant le fondu de départ ne le fait pas retomber', async () => {
+    assertRise(await envelope([PLAY, [0.152, 'setVolume', '$id', 0.9]], 0.152), 0.06, 0.09);
+  });
+
+  test('rétablir le volume général en plein fondu du minuteur remonte en douceur', async () => {
+    assertRise(await envelope([PLAY, [0.4, 'fadeMaster', 0, 1], [1.24, 'setMasterVolume', 1]], 1.24), 0.016, 0.1);
+  });
+
+  test('glisser un curseur (appels rapprochés) suit sans creux ni saut', async () => {
+    const drag = (method, args) => Array.from({ length: 60 }, (_, i) => [0.4 + i * 0.008, method, ...args((i + 1) / 60)]);
+    assertRise(await envelope([[0, 'setVolume', '$id', 0.1], PLAY,
+      ...drag('setVolume', x => ['$id', 0.1 + 0.9 * x])], 0.39), 0.01, 0.1);
+    // À 1 kHz le médium agit en plein : +6 dB doublent le niveau.
+    assertRise(await envelope([PLAY, ...drag('setMix', x => ['$id', { mid: 6 * x }])], 0.39), 0.1, 0.1995);
+  });
+
   test("rejouer pendant le fondu : l'ancienne queue s'éteint avec ses propres réglages", async t => {
     const { tail, fresh, start } = await page.evaluate(async () => {
       const [left, right] = await lab.render([1000], 1.6, [
@@ -358,6 +402,17 @@ describe('cycle de vie, sur le vrai contexte', () => {
       await upstream(FULL);
       await page.evaluate(() => { engine.stop(id); return engine.play(id); });
       await upstream(NEUTRAL);
+    } finally { await closeContext(); }
+  });
+
+  test("les lectures arrêtées sont oubliées à la fin de leur fondu", async () => {
+    try {
+      const tails = await page.evaluate(async () => {
+        for (let i = 0; i < 3; i++) { await engine.play(id); engine.stop(id); }
+        return engine.entries.get(id).tails.size;
+      });
+      assert.equal(tails, 3);
+      await page.waitFor(() => engine.entries.get(id).tails.size === 0);
     } finally { await closeContext(); }
   });
 

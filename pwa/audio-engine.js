@@ -282,10 +282,8 @@ class AudioEngine {
     entry.voice = null;
     entry.tails.add(voice);
 
-    const now = this.ctx.currentTime;
     const g   = voice.gain.gain;
-    g.cancelScheduledValues(now);
-    g.setValueAtTime(g.value, now);
+    const now = this._hold(g);
     g.linearRampToValueAtTime(0, now + FADE_SECONDS);
 
     voice.node.onended = () => this._releaseVoice(entry, voice);
@@ -362,17 +360,24 @@ class AudioEngine {
    */
   fadeMaster(volume, seconds) {
     if (!this.master) return;
+    const now = this._hold(this.master.gain);
+    this.master.gain.linearRampToValueAtTime(volume, now + seconds);
+  }
+
+  /**
+   * Fige `param` à sa valeur courante et renvoie l'instant présent. Annuler une
+   * rampe linéaire inachevée ne suffit pas : la valeur reviendrait d'un coup à
+   * son point de départ (minuteur prolongé en plein fondu : 16 % → 100 %).
+   */
+  _hold(param) {
     const now = this.ctx.currentTime;
-    const g   = this.master.gain;
-    g.cancelScheduledValues(now);
-    g.setValueAtTime(g.value, now);
-    g.linearRampToValueAtTime(volume, now + seconds);
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(param.value, now);
+    return now;
   }
 
   _ramp(param, value) {
-    const now = this.ctx.currentTime;
-    param.cancelScheduledValues(now);
-    param.setTargetAtTime(value, now, RAMP_SECONDS);
+    param.setTargetAtTime(value, this._hold(param), RAMP_SECONDS);
   }
 
   // ─── Chaîne d'une lecture ──────────────────────────
