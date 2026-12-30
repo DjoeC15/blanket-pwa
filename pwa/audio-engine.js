@@ -48,6 +48,16 @@ const RAMP_SECONDS = 0.03;
 const NEUTRAL_MIX = Object.freeze({ pan: 0, low: 0, mid: 0, high: 0 });
 const MIX_LIMITS  = { pan: [-1, 1], low: [-12, 6], mid: [-12, 6], high: [-12, 6] };
 
+/** Copie complète et bornée ; tout champ absent ou non numérique vaut 0. */
+function normalizeMix(mix) {
+  return Object.fromEntries(Object.entries(MIX_LIMITS).map(([key, [min, max]]) => {
+    const value = mix?.[key];
+    return [key, typeof value === 'number' && !Number.isNaN(value)
+      ? Math.min(max, Math.max(min, value))
+      : NEUTRAL_MIX[key]];
+  }));
+}
+
 const EQ_BANDS = {
   low:  { type: 'lowshelf',  frequency: 200 },
   mid:  { type: 'peaking',   frequency: 1000, Q: 0.7 },
@@ -327,14 +337,7 @@ class AudioEngine {
     const entry = this.entries.get(id);
     if (!entry) return;
 
-    entry.mix = {};
-    for (const [key, [min, max]] of Object.entries(MIX_LIMITS)) {
-      const value = mix?.[key];
-      entry.mix[key] = typeof value === 'number' && !Number.isNaN(value)
-        ? Math.min(max, Math.max(min, value))
-        : NEUTRAL_MIX[key];
-    }
-
+    entry.mix = normalizeMix(mix);
     const voice = entry.voice;
     if (!voice) return;
     // Les nœuds manquants sont insérés neutres, donc sans effet audible, puis
@@ -571,3 +574,4 @@ class AudioEngine {
 
 window.AudioEngine = AudioEngine;
 window.NEUTRAL_MIX = NEUTRAL_MIX;
+window.normalizeMix = normalizeMix;

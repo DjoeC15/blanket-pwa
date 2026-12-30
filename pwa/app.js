@@ -120,6 +120,40 @@ const minutesLabel = m => (m % 60 === 0 ? `${m / 60} h` : `${m} min`);
 
 const catLabel = cat => t(cat === CUSTOM_CATEGORY ? 'cat.custom' : 'cat.' + cat);
 
+/** Volume lu dans le stockage : 0 à 1, sinon `fallback`. */
+const readVolume = (value, fallback) => (Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : fallback);
+
+// Curseurs de la feuille « Régler les sons », dans l'ordre d'affichage. `label`
+// est la clé i18n ; la balance s'affiche en centièmes.
+const MIX_SLIDERS = [
+  { key: 'low',  label: 'eqLow',   min: -12,  max: 6,   step: 1,  scale: 1 },
+  { key: 'mid',  label: 'eqMid',   min: -12,  max: 6,   step: 1,  scale: 1 },
+  { key: 'high', label: 'eqHigh',  min: -12,  max: 6,   step: 1,  scale: 1 },
+  { key: 'pan',  label: 'balance', min: -100, max: 100, step: 10, scale: 100 },
+];
+
+const isNeutralMix = mix => MIX_SLIDERS.every(({ key }) => !mix[key]);
+
+/** « −4 », « +3 », « 0 » : le vrai signe moins, de la largeur du plus. */
+const signed = v => (v < 0 ? '−' : v > 0 ? '+' : '') + Math.abs(v);
+
+const balanceLabel = v => (v ? t(v < 0 ? 'balanceL' : 'balanceR', { n: Math.abs(v) }) : '0');
+
+/** « Aigu −4 · G 30 », vide si tout est neutre. */
+function mixSummary(mix) {
+  return MIX_SLIDERS.filter(({ key }) => mix[key]).map(({ key, label, scale }) => {
+    const v = Math.round(mix[key] * scale);
+    return key === 'pan' ? balanceLabel(v) : `${t(label)}\u00a0${signed(v)}`;
+  }).join(' · ');
+}
+
+/** Pose `--value`, le pourcentage de la plage min..max. */
+function paintSlider(slider) {
+  const min = Number(slider.min || 0);
+  const max = Number(slider.max || 100);
+  slider.style.setProperty('--value', (Number(slider.value) - min) * 100 / (max - min) + '%');
+}
+
 // Distance (px) au-delà de laquelle un geste tactile n'est plus un appui.
 const SLIDER_SLOP = 8;
 
@@ -142,13 +176,8 @@ function bindSlider(slider, { onInput, onCommit }) {
   let settled = null;      // dernière valeur légitime, rétablie sur un input refusé
   let dirty   = false;     // une valeur transmise attend sa validation
 
-  const paint = () => {
-    const min = Number(slider.min || 0);
-    const max = Number(slider.max || 100);
-    slider.style.setProperty('--value', (Number(slider.value) - min) / (max - min) * 100 + '%');
-  };
   const forward = () => {
-    paint();
+    paintSlider(slider);
     dirty = true;
     settled = slider.value;
     onInput?.(Number(slider.value));
@@ -234,7 +263,7 @@ function bindSlider(slider, { onInput, onCommit }) {
   });
   slider.addEventListener('change', commit);
 
-  paint();
+  paintSlider(slider);
 }
 
 /** « sand_drawing-v2.mp3 » → « Sand Drawing V2 » */
@@ -285,11 +314,12 @@ class BlanketApp {
     this.custom       = new Map();   // id → enregistrement IndexedDB
     this.isPlaying    = false;
     this.masterVol    = 0.8;
-    this.presets      = this._loadJSON(PRESETS_KEY, []);
+    this.presets      = this._loadPresets();
     this.activePreset = null;
     this.filter       = 'All';
     this.ui           = { ...DEFAULT_UI, ...this._loadJSON(UI_KEY, {}) };
     this.timer        = null;        // { endAt, minutes, fade, fading }
+    this._mixer       = null;        // feuille « Régler les sons » ouverte : { list, rows, open }
     this._stack       = [];          // calques ouverts (menu, feuille, dialogue, écran)
     this._db          = new SoundDB();
     this.engine       = new AudioEngine();
@@ -321,7 +351,7 @@ class BlanketApp {
   _initAudio() {
     this.engine.setMasterVolume(this.masterVol);
     SOUNDS.forEach(({ name, icon, category }) => {
-      this.states[name] = { active: false, volume: 0.5 };
+      this.states[name] = { active: false, volume: 0.5, mix: normalizeMix() };
       this.meta[name]   = { icon, category, custom: false };
       this.engine.register(name, { url: SOUND_PATH + name + '.ogg' });
     });
@@ -412,14 +442,7 @@ class BlanketApp {
     const more = row.querySelector('.row-more');
 
     bindSlider(slider, {
-      onInput: v => {
-        label.textContent = v + '%';
-        if (!this.states[id]) return;
-        this.states[id].volume = v / 100;
-        this.engine.setVolume(id, v / 100);
-        const chip = this._chipLabels?.get(id);
-        if (chip) chip.textContent = v + '%';
-      },
+      onInput: v => this._setVolume(id, v),
       onCommit: () => this._saveSettings(),
     });
 
@@ -431,16 +454,35 @@ class BlanketApp {
     const r = this.rows[id];
     const s = this.states[id];
     if (!r || !s) return;
-    const v = Math.round(s.volume * 100);
     r.row.classList.toggle('active', s.active);
     r.toggle.setAttribute('aria-pressed', String(s.active));
     r.glyph.classList.toggle('filled', s.active);
-    r.slider.value = v;
-    r.slider.style.setProperty('--value', v + '%');
-    r.label.textContent = v + '%';
+    this._paintVolume(id);
+  }
+
+  _setVolume(id, percent) {
+    if (!this.states[id]) return;
+    this.states[id].volume = percent / 100;
+    this.engine.setVolume(id, percent / 100);
+    this._paintVolume(id);
+  }
+
+  /** Le volume s'affiche sur la ligne, sur la pastille et dans la feuille de réglage. */
+  _paintVolume(id) {
+    const v = Math.round(this.states[id].volume * 100);
+    const text = v + '%';
+    for (const shown of [this.rows[id], this._mixer?.rows.get(id)]) {
+      if (!shown) continue;
+      shown.slider.value = v;
+      paintSlider(shown.slider);
+      shown.label.textContent = text;
+    }
+    const chip = this._chipLabels?.get(id);
+    if (chip) chip.textContent = text;
   }
 
   _renderChips() {
+    this._renderMixer();
     const wrap = $('activeChips');
     wrap.replaceChildren();
     this._chipLabels = new Map();
@@ -485,7 +527,7 @@ class BlanketApp {
     const { id, name, blob } = record;
     const iconName = record.icon || 'music_note';
     this.custom.set(id, { ...record, icon: iconName });
-    this.states[id] = { active: false, volume: 0.5 };
+    this.states[id] = { active: false, volume: 0.5, mix: normalizeMix() };
     this.meta[id]   = { title: name, icon: iconName, category: CUSTOM_CATEGORY, custom: true };
     this.engine.register(id, { blob }, {
       maxSeconds: CUSTOM_MAX_SECONDS,
@@ -853,6 +895,157 @@ class BlanketApp {
     });
   }
 
+  // ─── Régler les sons ───────────────────────────────
+
+  _openMixerSheet() {
+    this._sheet(t('tuneSounds'), body => {
+      const list = h('div.mixer-list');
+      body.append(list);
+      this._mixer = { list, rows: new Map(), open: null };
+      this._renderMixer();
+      return () => { this._mixer = null; };
+    });
+  }
+
+  /**
+   * Aligne la feuille ouverte sur les sons actifs. Une ligne déjà là n'est pas
+   * reconstruite : elle peut être dépliée, avoir le focus ou un doigt dessus.
+   */
+  _renderMixer() {
+    this._renderMixerButton();
+    if (!this._mixer) return;
+    const { list, rows } = this._mixer;
+    const active = this._activeIds();
+
+    list.querySelector('.mix-empty')?.remove();
+    for (const [id, { row }] of rows) {
+      if (active.includes(id)) continue;
+      row.remove();
+      rows.delete(id);
+      if (this._mixer.open === id) this._mixer.open = null;
+    }
+    active.forEach((id, i) => {
+      if (!rows.has(id)) list.insertBefore(this._makeMixerRow(id), list.children[i] ?? null);
+    });
+    if (!active.length) {
+      list.appendChild(h('div.mix-empty', {}, icon('tune'), t('tuneEmpty'), h('br'), t('tuneEmptyHint')));
+    }
+  }
+
+  /** Teinté si un son actif est réglé : ce qu'on entend n'est pas le son d'origine. */
+  _renderMixerButton() {
+    const tuned = this._activeIds().some(id => !isNeutralMix(this.states[id].mix));
+    $('mixerBtn').classList.toggle('tuned', tuned);
+    $('mixerBtn').firstElementChild.classList.toggle('filled', tuned);
+  }
+
+  _makeMixerRow(id) {
+    const title = this._title(id);
+    const volume = Math.round(this.states[id].volume * 100);
+    const summary = h('div.mixer-summary');
+    const toggle  = h('button.text-button.pressable', {
+      'aria-expanded': 'false',
+      onclick: () => { this._openMixerRow(this._mixer?.open === id ? null : id); this._haptic('tick'); },
+    });
+    const slider = h('input.m3-slider.mixer-volume', {
+      type: 'range', min: '0', max: '100', value: String(volume), 'aria-label': t('volumeOf', { name: title }),
+    });
+    const label = h('span.volume-label', {}, volume + '%');
+    bindSlider(slider, { onInput: v => this._setVolume(id, v), onCommit: () => this._saveSettings() });
+
+    const row = h('div.mixer-row', { dataset: { id } },
+      h('span.sound-icon', {}, icon(this.meta[id].icon, true)),
+      h('div.mixer-head', {}, h('div.mixer-copy', {}, h('div.mixer-name', {}, title), summary), toggle),
+      slider, label);
+    this._mixer.rows.set(id, { row, slider, label, summary, toggle, panel: null });
+    this._labelMixerToggle(id);
+    this._paintMix(id);
+    return row;
+  }
+
+  _labelMixerToggle(id) {
+    const { toggle, panel } = this._mixer.rows.get(id);
+    const text = t(panel ? 'close' : 'adjust');
+    toggle.textContent = text;
+    toggle.setAttribute('aria-label', `${text}, ${this._title(id)}`);
+    toggle.setAttribute('aria-expanded', String(Boolean(panel)));
+  }
+
+  /** Déplie ce son (null : aucun) et replie l'autre. */
+  _openMixerRow(id) {
+    if (!this._mixer) return;
+    const { rows, open } = this._mixer;
+    this._mixer.open = id;
+    for (const changed of new Set([open, id])) {
+      const r = rows.get(changed);
+      if (!r) continue;
+      r.panel?.el.remove();
+      r.panel = changed === id ? this._makeMixerPanel(id) : null;
+      r.row.classList.toggle('open', Boolean(r.panel));
+      if (r.panel) r.row.appendChild(r.panel.el);
+      this._labelMixerToggle(changed);
+      this._paintMix(changed);
+    }
+    rows.get(id)?.row.scrollIntoView({ block: 'nearest' });
+  }
+
+  _makeMixerPanel(id) {
+    const title = this._title(id);
+    const sliders = MIX_SLIDERS.map(({ key, label, min, max, step, scale }) => {
+      const slider = h('input.m3-slider.from-zero', {
+        type: 'range', min: String(min), max: String(max), step: String(step), dataset: { key },
+        'aria-label': `${t(label)}, ${title}`, style: `--zero: ${-min * 100 / (max - min)}%`,
+      });
+      const value = h('span.mixer-value', { 'aria-hidden': 'true' });
+      bindSlider(slider, {
+        onInput: v => this._setMix(id, { ...this.states[id]?.mix, [key]: v / scale }),
+        onCommit: () => this._saveSettings(),
+      });
+      return { key, scale, slider, value, el: h('div.mixer-band', {}, h('span', { 'aria-hidden': 'true' }, t(label)), slider, value) };
+    });
+    const reset = h('button.text-button.mixer-reset.pressable', { onclick: () => this._resetMix(id) }, t('reset'));
+    return { sliders, reset, el: h('div.mixer-panel', { role: 'group', 'aria-label': title }, sliders.map(s => s.el), reset) };
+  }
+
+  _setMix(id, mix) {
+    const s = this.states[id];
+    if (!s) return;
+    s.mix = normalizeMix(mix);
+    this.engine.setMix(id, s.mix);
+    this._paintMix(id);
+    this._renderMixerButton();
+  }
+
+  _paintMix(id) {
+    const r = this._mixer?.rows.get(id);
+    const mix = this.states[id]?.mix;
+    if (!r || !mix) return;
+    r.summary.textContent = mixSummary(mix);
+    if (!r.panel) return;
+    r.panel.sliders.forEach(({ key, scale, slider, value }) => {
+      const v = Math.round(mix[key] * scale);
+      const db = `${signed(v)}\u00a0dB`;
+      slider.value = v;
+      paintSlider(slider);
+      value.textContent = key === 'pan' ? balanceLabel(v) : db;
+      slider.setAttribute('aria-valuetext', key !== 'pan' ? db
+        : t(v < 0 ? 'balanceLeft' : v > 0 ? 'balanceRight' : 'balanceCenter', { n: Math.abs(v) }));
+    });
+    // Un bouton désactivé perd le focus : on le rend à celui de la ligne.
+    if (isNeutralMix(mix) && document.activeElement === r.panel.reset) r.toggle.focus({ preventScroll: true });
+    r.panel.reset.disabled = isNeutralMix(mix);
+  }
+
+  /** EQ et balance seulement : le volume n'est pas un réglage à défaire. */
+  _resetMix(id) {
+    const previous = this.states[id]?.mix;
+    if (!previous) return;
+    const apply = mix => { this._setMix(id, mix); this._saveSettings(); };
+    apply(NEUTRAL_MIX);
+    this._haptic('tick');
+    this._snack(t('mixReset', { name: this._title(id) }), { action: t('undo'), onAction: () => apply(previous) });
+  }
+
   // ─── Mixes (presets) ───────────────────────────────
 
   _openMixesSheet() {
@@ -877,7 +1070,7 @@ class BlanketApp {
       return;
     }
     [...this.presets].sort((a, b) => (b.usedAt || 0) - (a.usedAt || 0)).forEach(preset => {
-      const ids = Object.entries(preset.sounds ?? {}).filter(([id, s]) => s.active && this.meta[id]).map(([id]) => id);
+      const ids = Object.entries(preset.sounds ?? {}).filter(([id, s]) => s?.active && this.meta[id]).map(([id]) => id);
       const current = preset.id === this.activePreset;
       list.appendChild(h('div.mix-row.pressable' + (current ? '.current' : ''), {
         role: 'button', tabindex: '0',
@@ -907,7 +1100,7 @@ class BlanketApp {
 
   _currentSounds() {
     return Object.fromEntries(
-      Object.entries(this.states).map(([n, s]) => [n, { active: s.active, volume: s.volume }])
+      Object.entries(this.states).map(([n, s]) => [n, { active: s.active, volume: s.volume, mix: { ...s.mix } }])
     );
   }
 
@@ -961,7 +1154,7 @@ class BlanketApp {
   }
 
   _loadPreset(preset) {
-    this.masterVol = preset.masterVol ?? 0.8;
+    this.masterVol = readVolume(preset.masterVol, 0.8);
     this._renderMaster();
     if (!this.timer?.fading) this.engine.setMasterVolume(this.masterVol);
 
@@ -970,9 +1163,12 @@ class BlanketApp {
       const wanted = preset.sounds?.[name];
       const s = this.states[name];
       const nextActive = Boolean(wanted?.active);
-      if (wanted) s.volume = wanted.volume;
-      this.engine.setVolume(name, s.volume);
+      // D'abord l'arrêt : un son qui s'éteint garde ses réglages jusqu'au silence.
       if (s.active && !nextActive) this._pauseSound(name);
+      s.volume = readVolume(wanted?.volume, s.volume);
+      this.engine.setVolume(name, s.volume);
+      // Un mix enregistré avant les réglages par son vaut neutre.
+      this._setMix(name, wanted?.mix);
       if (!s.active && nextActive && this.isPlaying) this._playSound(name);
       s.active = nextActive;
       this._renderRow(name);
@@ -1616,16 +1812,17 @@ class BlanketApp {
     const s = this._loadJSON(SETTINGS_KEY, null);
     if (!s) return;
 
-    if (s.masterVol !== undefined) {
-      this.masterVol = s.masterVol;
-      this.engine.setMasterVolume(this.masterVol);
-    }
+    this.masterVol = readVolume(s.masterVol, this.masterVol);
+    this.engine.setMasterVolume(this.masterVol);
     if (this.presets.some(p => p.id === s.activePreset)) this.activePreset = s.activePreset;
 
     Object.entries(s.sounds ?? {}).forEach(([name, state]) => {
-      if (!this.states[name]) return;
-      this.states[name] = { active: state.active, volume: state.volume };
-      this.engine.setVolume(name, state.volume);
+      const s = this.states[name];
+      if (!s || !state) return;
+      s.active = Boolean(state.active);
+      s.volume = readVolume(state.volume, s.volume);
+      this.engine.setVolume(name, s.volume);
+      this._setMix(name, state.mix);
       this._renderRow(name);
     });
 
@@ -1643,6 +1840,12 @@ class BlanketApp {
 
   _saveJSON(key, data) {
     try { localStorage.setItem(key, JSON.stringify(data)); } catch (_) {}
+  }
+
+  /** Écarte ce qui ferait planter la liste des mix. */
+  _loadPresets() {
+    const presets = this._loadJSON(PRESETS_KEY, []);
+    return Array.isArray(presets) ? presets.filter(p => typeof p?.name === 'string') : [];
   }
 
   _loadJSON(key, fallback) {
@@ -1676,6 +1879,7 @@ class BlanketApp {
   _attachEvents() {
     $('playBtn').addEventListener('click', () => this._togglePlay());
     $('timerBtn').addEventListener('click', () => this._openTimerSheet());
+    $('mixerBtn').addEventListener('click', () => this._openMixerSheet());
     $('mixesBtn').addEventListener('click', () => this._openMixesSheet());
     $('moreBtn').addEventListener('click', e => this._menu(e.currentTarget, [
       { icon: 'settings',   label: t('settings'),    action: () => this._openSettings() },

@@ -302,7 +302,7 @@ body.scrolled .top-app-bar h1 { opacity: 0; }
 .small-title { font-size: 22px; font-weight: 400; opacity: 0; transition: opacity 150ms linear; }
 body.scrolled .small-title { opacity: 1; }
 .app-actions { display: flex; }
-#timerBtn.running { color: var(--primary); }
+#timerBtn.running, #mixerBtn.tuned { color: var(--primary); }
 
 /* ─── Now playing & filtres ───────────────────────────────────────── */
 
@@ -396,7 +396,7 @@ body.scrolled .small-title { opacity: 1; }
   background: var(--surface-high);
   transition: background 200ms var(--ease), color 200ms var(--ease), border-radius 250ms var(--ease);
 }
-.sound-row.active .sound-icon {
+.sound-row.active .sound-icon, .mixer-row .sound-icon {
   border-radius: 12px;
   background: var(--primary-container);
   color: var(--on-primary-container);
@@ -486,6 +486,25 @@ body.scrolled .small-title { opacity: 1; }
 .m3-slider::-moz-range-track { height: 12px; border-radius: 6px; background: var(--surface-highest); }
 .m3-slider::-moz-range-progress { height: 12px; border-radius: 6px; background: var(--track-active); }
 .m3-slider::-moz-range-thumb { width: 4px; height: 28px; border: 0; border-radius: 2px; background: var(--track-active); }
+
+/* Curseur dont le remplissage part de zéro (--zero, en % de la piste), vers la
+   gauche ou la droite. Les bornes min/max se replient quand le curseur est de
+   l'autre côté. Le repère dépasse de la piste, donc il est sur l'élément. */
+.m3-slider.from-zero {
+  --before: calc(var(--value) - 5px);
+  --after:  calc(var(--value) + 5px);
+  --fill: linear-gradient(to right,
+    var(--surface-highest) 0 min(var(--zero), var(--before)),
+    var(--track-active) 0 var(--before),
+    transparent 0 var(--after),
+    var(--track-active) 0 max(var(--zero), var(--after)),
+    var(--surface-highest) 0 100%);
+  --mark: linear-gradient(var(--outline) 0 0) var(--zero) 50% / 2px 24px no-repeat;
+  background: var(--mark);
+}
+.m3-slider.from-zero::-webkit-slider-runnable-track { background: var(--mark), var(--fill); }
+.m3-slider.from-zero::-moz-range-track { background: var(--mark), var(--fill); }
+.m3-slider.from-zero::-moz-range-progress { background: none; }
 
 /* ─── Lecteur persistant ──────────────────────────────────────────── */
 
@@ -750,6 +769,39 @@ body.scrolled .small-title { opacity: 1; }
 .mix-icons { display: flex; gap: 2px; }
 .mix-icons .icon { font-size: 16px; }
 .mix-row .row-more { flex: none; }
+
+.mixer-row {
+  display: grid;
+  grid-template-columns: 56px 1fr 44px;
+  align-items: center;
+  padding: 4px 0;
+  scroll-margin-bottom: calc(16px + var(--inset-bottom));   /* le dernier, déplié, reste au-dessus de la barre système */
+}
+.mixer-head { grid-column: 2 / -1; min-width: 0; min-height: 48px; display: flex; align-items: center; gap: 8px; padding-left: 8px; }
+.mixer-copy { flex: 1; min-width: 0; }
+.mixer-name { font-size: 16px; line-height: 24px; letter-spacing: .15px; overflow-wrap: anywhere; }
+.mixer-summary { font-size: 12px; line-height: 16px; letter-spacing: .4px; font-variant-numeric: tabular-nums; color: var(--on-surface-variant); }
+/* Déplié, il répéterait les valeurs du panneau et, en passant à la ligne,
+   pousserait les curseurs sous le doigt. */
+.mixer-row.open .mixer-summary { display: none; }
+.mixer-row .m3-slider { height: 48px; }
+.mixer-row .text-button { flex: none; min-height: 48px; padding: 0 8px; border-radius: 24px; }
+.mixer-volume { grid-column: 2; margin-left: 8px; width: calc(100% - 8px); }
+.mixer-panel {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: max-content 1fr 44px;
+  align-items: center;
+  column-gap: 12px;
+  margin: 4px 0 8px;
+  padding: 8px 8px 4px 16px;
+  border-radius: 16px;
+  background: var(--surface-container);
+  font-size: 14px;
+}
+.mixer-band { display: contents; }
+.mixer-value { font-size: 12px; letter-spacing: .4px; font-variant-numeric: tabular-nums; color: var(--on-surface-variant); text-align: right; white-space: nowrap; }
+.mixer-reset { grid-column: 1 / -1; justify-self: end; margin-right: -8px; }
 
 .choice-grid { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 8px; }
 .timer-status {
