@@ -803,6 +803,30 @@ body.scrolled .small-title { opacity: 1; }
 }
 .mixer-band { display: contents; }
 .mixer-value { font-size: 12px; letter-spacing: .4px; font-variant-numeric: tabular-nums; color: var(--on-surface-variant); text-align: right; white-space: nowrap; }
+.mixer-panel .segmented { grid-column: 1 / -1; margin: 4px 8px 8px 0; }
+
+/* EQ 5 bandes. --at : position de la poignée, de 0 (bas) à 1 (haut). */
+.eq-graphic { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(5, 1fr); margin: 0 8px 4px 0; }
+.eq-band { display: flex; flex-direction: column; align-items: center; font-size: 12px; line-height: 16px; letter-spacing: .4px; font-variant-numeric: tabular-nums; color: var(--on-surface-variant); }
+.eq-track { --rail: 128px; --track-active: var(--primary); position: relative; width: 100%; height: calc(var(--rail) + 40px); }
+.eq-rail, .eq-fill { position: absolute; left: 50%; width: 12px; margin-left: -6px; border-radius: 6px; pointer-events: none; }
+.eq-rail { top: 20px; height: var(--rail); background: var(--surface-highest); }
+.eq-rail::after { content: ''; position: absolute; left: -6px; right: -6px; top: calc(50% - 1px); height: 2px; background: var(--outline); }
+.eq-fill {
+  background: var(--track-active);
+  border-radius: 0;
+  bottom: calc(20px + var(--rail) * min(var(--at), .5));
+  height: calc(var(--rail) * max(var(--at) - .5, .5 - var(--at)));
+}
+.eq-input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; pointer-events: none; }
+.eq-thumb {
+  position: absolute; left: 50%; width: 48px; height: 40px; margin-left: -24px;
+  bottom: calc(var(--rail) * var(--at));
+  display: grid; place-items: center;
+  touch-action: none; cursor: grab;
+}
+.eq-thumb::after { content: ''; width: 32px; height: 8px; border-radius: 4px; background: var(--track-active); box-shadow: 0 0 0 3px var(--surface-container); }
+.eq-input:focus-visible + .eq-thumb::after { outline: 2px solid var(--primary); outline-offset: 4px; }
 .mixer-reset { grid-column: 1 / -1; justify-self: end; margin-right: -8px; }
 
 .choice-grid { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 8px; }

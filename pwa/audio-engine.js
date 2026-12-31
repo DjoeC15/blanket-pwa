@@ -13,7 +13,10 @@
  * Un son réglé (setMix) reçoit en plus, et seulement s'il en a besoin, un EQ
  * avant son gain et un panoramique après :
  *
- *   source ─→ [grave ─→ médium ─→ aigu] ─→ gain ─→ [panner ─→ makeup] ─→ master
+ *   source ─→ [EQ 3 ou 5 bandes] ─→ gain ─→ [panner ─→ makeup] ─→ master
+ *
+ * Entre le master et la sortie, `headroom` baisse l'ensemble d'un cran fixe quand
+ * la somme des sons pourrait dépasser le maximum (voir _updateHeadroom).
  *
  * Chaque son est décodé UNE seule fois vers du PCM mono au sampleRate du
  * contexte, puis bouclé depuis la mémoire. Pendant la lecture il ne reste
@@ -36,26 +39,43 @@ const MAX_LOOP_SECONDS = 45;
 const TRIM_CROSSFADE_SECONDS = 1.5;
 const SEAM_CROSSFADE_SECONDS = 0.08;
 
+// Sons importés : une chanson finit souvent par un fondu ou un silence, qui
+// ferait un trou à chaque tour (voir _prepareLoop). Niveaux en dB sous le niveau
+// moyen du morceau : en dessous de SILENCE on retire tout ; entre SILENCE et
+// FADED, c'est une fin de fondu, dont on ne retire que quelques secondes pour ne
+// pas amputer un morceau qui finit doucement.
+const SONG_CROSSFADE_SECONDS = 4;
+const SILENCE_DB = -40;
+const FADED_DB   = -20;
+const MAX_FADE_CUT_SECONDS = 10;
+
 // Fondu au démarrage / à l'arrêt d'un son, pour éviter les clics.
 const FADE_SECONDS = 0.25;
 
 // Constante de temps des changements de réglage en cours de lecture.
 const RAMP_SECONDS = 0.03;
 
-// Réglages par son : panoramique de -1 (gauche) à 1 (droite), EQ en dB. Le gain
-// est limité à +6 dB : trois bandes poussées satureraient, et il n'y a pas de
-// limiteur en sortie.
+// Réglages par son : panoramique de -1 (gauche) à 1 (droite), EQ 3 bandes en dB.
+// Un son passé à l'EQ 5 bandes porte en plus `bands` (dB) et `graphic: true` ;
+// `bands` reste en mémoire quand on revient à 3 bandes. Un seul EQ agit à la fois.
 const NEUTRAL_MIX = Object.freeze({ pan: 0, low: 0, mid: 0, high: 0 });
 const MIX_LIMITS  = { pan: [-1, 1], low: [-12, 6], mid: [-12, 6], high: [-12, 6] };
 
+const GRAPHIC_FREQUENCIES = [60, 250, 1000, 4000, 12000];
+const GRAPHIC_LIMITS = [-12, 12];
+
+const clampOrZero = (value, [min, max]) => (typeof value === 'number' && !Number.isNaN(value)
+  ? Math.min(max, Math.max(min, value)) : 0);
+
 /** Copie complète et bornée ; tout champ absent ou non numérique vaut 0. */
 function normalizeMix(mix) {
-  return Object.fromEntries(Object.entries(MIX_LIMITS).map(([key, [min, max]]) => {
-    const value = mix?.[key];
-    return [key, typeof value === 'number' && !Number.isNaN(value)
-      ? Math.min(max, Math.max(min, value))
-      : NEUTRAL_MIX[key]];
-  }));
+  const result = Object.fromEntries(Object.entries(MIX_LIMITS)
+    .map(([key, limits]) => [key, clampOrZero(mix?.[key], limits)]));
+  if (Array.isArray(mix?.bands)) {
+    result.bands = GRAPHIC_FREQUENCIES.map((_, i) => clampOrZero(mix.bands[i], GRAPHIC_LIMITS));
+    if (mix.graphic === true) result.graphic = true;
+  }
+  return result;
 }
 
 const EQ_BANDS = {
@@ -64,6 +84,27 @@ const EQ_BANDS = {
   high: { type: 'highshelf', frequency: 4000 },
 };
 
+// Les deux EQ. Changer d'EQ en cours de lecture laisse les deux en série, celui
+// qu'on quitte étant ramené à zéro sans claquement. `gains` : dB de chaque filtre pour ces
+// réglages, tous nuls si l'autre EQ est choisi.
+const EQUALIZERS = {
+  simple: {
+    filters: Object.values(EQ_BANDS),
+    gains: mix => Object.keys(EQ_BANDS).map(band => (mix.graphic ? 0 : mix[band])),
+  },
+  graphic: {
+    filters: GRAPHIC_FREQUENCIES.map(frequency => ({ type: 'peaking', frequency, Q: 0.9 })),
+    gains: mix => GRAPHIC_FREQUENCIES.map((_, i) => (mix.graphic ? mix.bands[i] : 0)),
+  },
+};
+
+/** Gain maximal que l'EQ peut ajouter ; deux bandes voisines se cumulent un peu. */
+function eqBoost(mix) {
+  const raised = [...EQUALIZERS.simple.gains(mix), ...EQUALIZERS.graphic.gains(mix)].filter(gain => gain > 0);
+  if (!raised.length) return 1;
+  return 10 ** ((Math.max(...raised) + (raised.length > 1 ? 2 : 0)) / 20);
+}
+
 // StereoPanner répartit une source mono à puissance constante : -3 dB de chaque
 // côté au centre. Ce gain fixe les compense, pour que l'insérer ne s'entende pas.
 const PAN_MAKEUP = Math.SQRT2;
@@ -71,7 +112,7 @@ const PAN_MAKEUP = Math.SQRT2;
 // Version du format de cache PCM. À incrémenter si l'une des constantes
 // ci-dessus, le down-mix ou le format de clé changent : les entrées d'une
 // autre version sont purgées à l'ouverture du cache.
-const PCM_CACHE_VERSION = 2;
+const PCM_CACHE_VERSION = 3;
 
 /**
  * Sortie audio.
@@ -154,12 +195,32 @@ class PcmCache {
   remove(key) { return this._run('readwrite', s => s.delete(key)); }
 }
 
+// ─── Journal des coupures ────────────────────────────────────────────────────
+//
+// Une coupure en pleine nuit ne laisse aucune trace. On note donc quand Android
+// suspend le contexte, et quand l'horloge audio prend du retard sur l'horloge
+// réelle : le son s'est alors arrêté. À lire dans localStorage.blanket_audio_log.
+
+const LOG_KEY = 'blanket_audio_log';
+const LOG_SIZE = 100;
+const WATCH_MS = 30_000;
+const STALL_SECONDS = 0.25;
+
+function logAudio(event) {
+  try {
+    const log = JSON.parse(localStorage.getItem(LOG_KEY) || '[]');
+    log.push({ at: new Date().toISOString(), ...event });
+    localStorage.setItem(LOG_KEY, JSON.stringify(log.slice(-LOG_SIZE)));
+  } catch (_) {}
+}
+
 // ─── Moteur ──────────────────────────────────────────────────────────────────
 
 class AudioEngine {
   constructor() {
     this.ctx          = null;
     this.master       = null;
+    this.headroom     = null;
     this.masterVolume = 0.8;
     this.entries      = new Map();
     this._cache       = new PcmCache();
@@ -184,7 +245,10 @@ class AudioEngine {
 
       this.master = this.ctx.createGain();
       this.master.gain.value = this.masterVolume;
+      this.headroom = this.ctx.createGain();
+      this.master.connect(this.headroom);
       this._connectSink();
+      this._watch();
     }
 
     if (this.ctx.state === 'suspended') {
@@ -202,7 +266,7 @@ class AudioEngine {
 
     if (SINK_MODE === 'element' && canStream) {
       this._streamDest = this.ctx.createMediaStreamDestination();
-      this.master.connect(this._streamDest);
+      this.headroom.connect(this._streamDest);
 
       const el = document.createElement('audio');
       el.srcObject = this._streamDest.stream;
@@ -212,7 +276,7 @@ class AudioEngine {
       document.body.appendChild(el);
       this._sinkEl = el;
     } else {
-      this.master.connect(this.ctx.destination);
+      this.headroom.connect(this.ctx.destination);
     }
   }
 
@@ -220,27 +284,48 @@ class AudioEngine {
   _fallbackToDirectSink() {
     if (!this._sinkEl) return;
     console.warn('[blanket] sink <audio> indisponible, bascule sur ctx.destination');
-    try { this.master.disconnect(this._streamDest); } catch (_) {}
+    try { this.headroom.disconnect(this._streamDest); } catch (_) {}
     try { this._sinkEl.srcObject = null; this._sinkEl.remove(); } catch (_) {}
     this._sinkEl = this._streamDest = null;
-    this.master.connect(this.ctx.destination);
+    this.headroom.connect(this.ctx.destination);
+  }
+
+  /** Alimente le journal des coupures. Un réveil toutes les 30 s, rien en pause. */
+  _watch() {
+    const { ctx } = this;
+    let last = null;
+    ctx.addEventListener('statechange', () => {
+      last = null;
+      logAudio({ state: ctx.state });
+    });
+    setInterval(() => {
+      if (ctx.state !== 'running') { last = null; return; }
+      const now = { audio: ctx.currentTime, real: performance.now() / 1000 };
+      const late = last ? (now.real - last.real) - (now.audio - last.audio) : 0;
+      if (late > STALL_SECONDS) logAudio({ stall: Math.round(late * 100) / 100 });
+      last = now;
+    }, WATCH_MS);
   }
 
   // ─── Enregistrement des sons ───────────────────────
 
   /**
    * @param {{url?: string, blob?: Blob}} source
-   * @param {{maxSeconds?: number, onTrim?: (duration: number) => void}} [options]
+   * @param {{maxSeconds?: number, song?: boolean, onTrim?: (duration: number) => void}} [options]
+   *   song       — enchaîne la fin sur le début même si le fichier finit en fondu.
    *   maxSeconds — durée gardée en mémoire (défaut MAX_LOOP_SECONDS).
    *   onTrim     — appelé au décodage si le son a dû être coupé à maxSeconds.
    */
-  register(id, source, { maxSeconds = MAX_LOOP_SECONDS, onTrim = null } = {}) {
+  register(id, source, { maxSeconds = MAX_LOOP_SECONDS, song = false, onTrim = null } = {}) {
     if (this.entries.has(id)) return;
     this.entries.set(id, {
       source,
       maxSeconds,
+      song,
       onTrim,
       buffer:  null,
+      loopStart: 0,         // reprise de boucle, en secondes (début au premier tour)
+      peak:    1,           // amplitude maximale du buffer
       voice:   null,        // lecture en cours, voir _createVoice()
       tails:   new Set(),   // lectures arrêtées, encore en fondu
       volume:  0.5,
@@ -274,12 +359,13 @@ class AudioEngine {
     // ou une lecture a déjà démarré entre-temps.
     if (!buffer || !entry.wanted || entry.voice) return;
 
-    const voice = entry.voice = this._createVoice(buffer, entry.mix);
+    const voice = entry.voice = this._createVoice(buffer, entry.mix, entry.loopStart);
     const now   = this.ctx.currentTime;
     const g     = voice.gain.gain;
     g.setValueAtTime(0, now);
     g.linearRampToValueAtTime(entry.volume, now + FADE_SECONDS);
     voice.node.start();
+    this._updateHeadroom();
   }
 
   stop(id) {
@@ -291,6 +377,7 @@ class AudioEngine {
     if (!voice) return;
     entry.voice = null;
     entry.tails.add(voice);
+    this._updateHeadroom();
 
     const g   = voice.gain.gain;
     const now = this._hold(g);
@@ -324,14 +411,17 @@ class AudioEngine {
     const entry = this.entries.get(id);
     if (!entry) return;
     entry.volume = volume;
-    if (entry.voice) this._ramp(entry.voice.gain.gain, volume);
+    if (!entry.voice) return;
+    this._ramp(entry.voice.gain.gain, volume);
+    this._updateHeadroom();
   }
 
   /**
    * Panoramique et EQ d'un son. Tout champ absent ou non numérique vaut 0 :
    * `setMix(id)` remet donc au neutre. Appelable à tout moment, même avant la
    * création du contexte.
-   * @param {{pan?: number, low?: number, mid?: number, high?: number}} [mix]
+   * @param {{pan?: number, low?: number, mid?: number, high?: number,
+   *          graphic?: boolean, bands?: number[]}} [mix]
    */
   setMix(id, mix) {
     const entry = this.entries.get(id);
@@ -344,16 +434,48 @@ class AudioEngine {
     // rampés. Ceux devenus inutiles restent : les retirer pourrait claquer. Le
     // prochain play() reconstruit la chaîne minimale.
     this._insertMixNodes(voice, entry.mix);
-    if (voice.eq) {
-      for (const band in EQ_BANDS) this._ramp(voice.eq[band].gain, entry.mix[band]);
+    for (const [name, filters] of Object.entries(voice.eq)) {
+      const gains = EQUALIZERS[name].gains(entry.mix);
+      filters.forEach((filter, i) => this._ramp(filter.gain, gains[i]));
     }
     if (voice.panner) this._ramp(voice.panner.pan, entry.mix.pan);
+    this._updateHeadroom();
   }
 
   setMasterVolume(volume) {
     this.masterVolume = volume;
     if (!this.master) return;
     this._ramp(this.master.gain, volume);
+    this._updateHeadroom();
+  }
+
+  /**
+   * Empêche la somme des sons de dépasser le maximum de la sortie.
+   *
+   * Au-delà, les crêtes d'une musique forte sont écrêtées et avalent les sons
+   * discrets pendant ces passages : ils semblent baisser puis revenir. Un
+   * compresseur ferait pareil, en plus de coûter du CPU. On prend donc le pire
+   * cas (crêtes additionnées) et on baisse tout d'un cran qui ne dépend que des
+   * réglages, jamais de ce qui joue : l'équilibre entre les sons ne bouge pas.
+   * Tant que la somme tient, ce qui est le cas courant, le gain vaut 1.
+   */
+  _updateHeadroom() {
+    if (!this.headroom) return;
+    let left = 0, right = 0;
+    for (const { voice, volume, mix, peak } of this.entries.values()) {
+      if (!voice) continue;
+      const level = volume * peak * eqBoost(mix);
+      const angle = (mix.pan + 1) * Math.PI / 4;
+      left  += level * PAN_MAKEUP * Math.cos(angle);
+      right += level * PAN_MAKEUP * Math.sin(angle);
+    }
+    const target = Math.min(1, 1 / (this.masterVolume * Math.max(left, right)));
+    if (target === this._headroomTarget) return;
+    // Descendre vite, avant que le nouveau son n'ait fini son fondu ; remonter
+    // doucement, pour que l'arrêt d'un son ne fasse pas bondir les autres.
+    const seconds = target < (this._headroomTarget ?? 1) ? RAMP_SECONDS : 0.5;
+    this._headroomTarget = target;
+    this.headroom.gain.setTargetAtTime(target, this._hold(this.headroom.gain), seconds);
   }
 
   /**
@@ -390,21 +512,26 @@ class AudioEngine {
   // réglages. Tous sont déconnectés à la fin du fondu.
 
   /** Chaîne minimale pour ces réglages, muette et non démarrée. */
-  _createVoice(buffer, mix) {
+  _createVoice(buffer, mix, loopStart = 0) {
     const node = this.ctx.createBufferSource();
     node.buffer = buffer;
     node.loop   = true;
+    if (loopStart) {
+      node.loopStart = loopStart;
+      node.loopEnd   = buffer.duration;
+    }
 
     const gain = this.ctx.createGain();
     gain.gain.value = 0;
     node.connect(gain);
     gain.connect(this.master);
 
-    const voice = { node, gain, eq: null, panner: null, makeup: null };
+    const voice = { node, gain, eq: {}, panner: null, makeup: null };
     this._insertMixNodes(voice, mix);
     // Rien ne joue encore : les réglages s'appliquent d'emblée, sans rampe.
-    if (voice.eq) {
-      for (const band in EQ_BANDS) voice.eq[band].gain.value = mix[band];
+    for (const [name, filters] of Object.entries(voice.eq)) {
+      const gains = EQUALIZERS[name].gains(mix);
+      filters.forEach((filter, i) => { filter.gain.value = gains[i]; });
     }
     if (voice.panner) voice.panner.pan.value = mix.pan;
     return voice;
@@ -412,20 +539,22 @@ class AudioEngine {
 
   /** Ajoute, neutres, les nœuds que ces réglages exigent et qui manquent. */
   _insertMixNodes(voice, mix) {
-    if (!voice.eq && (mix.low || mix.mid || mix.high)) {
-      voice.eq = {};
-      for (const [band, { type, frequency, Q }] of Object.entries(EQ_BANDS)) {
-        const filter = voice.eq[band] = this.ctx.createBiquadFilter();
+    for (const [name, { filters, gains }] of Object.entries(EQUALIZERS)) {
+      if (voice.eq[name] || !gains(mix).some(Boolean)) continue;
+      const added = filters.map(({ type, frequency, Q }) => {
+        const filter = this.ctx.createBiquadFilter();
         filter.type = type;
         filter.frequency.value = frequency;
         if (Q) filter.Q.value = Q;
-      }
-      const { low, mid, high } = voice.eq;
-      low.connect(mid);
-      mid.connect(high);
-      high.connect(voice.gain);
+        return filter;
+      });
+      added.reduce((from, to) => from.connect(to));
+      // En tête de chaîne : seule la sortie de la source est rebranchée.
+      const next = Object.values(voice.eq).at(-1)?.[0] ?? voice.gain;
+      added.at(-1).connect(next);
       voice.node.disconnect();
-      voice.node.connect(low);
+      voice.node.connect(added[0]);
+      voice.eq[name] = added;
     }
 
     if (!voice.panner && mix.pan) {
@@ -442,7 +571,7 @@ class AudioEngine {
   _releaseVoice(entry, voice) {
     entry.tails.delete(voice);
     const { node, gain, eq, panner, makeup } = voice;
-    for (const n of [node, ...Object.values(eq ?? {}), gain, panner, makeup]) n?.disconnect();
+    for (const n of [node, ...Object.values(eq).flat(), gain, panner, makeup]) n?.disconnect();
   }
 
   // ─── Chargement & traitement ───────────────────────
@@ -456,7 +585,12 @@ class AudioEngine {
 
     if (!entry.loading) {
       entry.loading = this._load(id, entry)
-        .then(buf => { entry.buffer = buf; return buf; })
+        .then(({ buffer, loopStart }) => {
+          entry.buffer    = buffer;
+          entry.loopStart = loopStart;
+          entry.peak      = this._peak(buffer);
+          return buffer;
+        })
         .catch(err => {
           console.warn('[blanket] chargement audio échoué:', id, err);
           entry.loading = null;   // autorise une nouvelle tentative
@@ -475,7 +609,7 @@ class AudioEngine {
     if (cached?.pcm?.length) {
       const buf = this.ctx.createBuffer(1, cached.pcm.length, rate);
       buf.copyToChannel(cached.pcm, 0);
-      return buf;
+      return { buffer: buf, loopStart: cached.loopStart };
     }
 
     // 2. Octets compressés
@@ -491,14 +625,14 @@ class AudioEngine {
 
     // 4. Mono, au sampleRate du contexte, coupé si trop long
     const trimmed   = decoded.duration > entry.maxSeconds;
-    const processed = await this._process(decoded, entry.maxSeconds);
+    const processed = await this._process(decoded, entry.maxSeconds, entry.song);
     if (trimmed && entry.onTrim) {
       try { entry.onTrim(decoded.duration); } catch (_) {}
     }
 
     // 5. Mise en cache (best-effort, ne doit jamais bloquer la lecture)
     this._cache
-      .put({ key, rate, pcm: processed.getChannelData(0).slice() })
+      .put({ key, rate, loopStart: processed.loopStart, pcm: processed.buffer.getChannelData(0).slice() })
       .catch(() => {});
 
     return processed;
@@ -517,10 +651,10 @@ class AudioEngine {
    * OfflineAudioContext à 1 canal (le mixage stéréo→mono est fait par Web
    * Audio). Les sons plus longs que maxSeconds sont coupés.
    */
-  async _process(buffer, maxSeconds) {
+  async _process(buffer, maxSeconds, song = false) {
     const rate     = this.ctx.sampleRate;
     const trimming = buffer.duration > maxSeconds;
-    const crossfade = trimming ? TRIM_CROSSFADE_SECONDS : SEAM_CROSSFADE_SECONDS;
+    const crossfade = song ? 0 : trimming ? TRIM_CROSSFADE_SECONDS : SEAM_CROSSFADE_SECONDS;
     const seconds  = trimming ? maxSeconds + crossfade : buffer.duration;
     const frames   = Math.floor(Math.min(seconds, buffer.duration) * rate);
 
@@ -532,7 +666,63 @@ class AudioEngine {
     src.start(0);
 
     const rendered = await off.startRendering();
-    return this._foldLoop(rendered, crossfade);
+    return song
+      ? this._prepareLoop(rendered, trimming)
+      : { buffer: this._foldLoop(rendered, crossfade), loopStart: 0 };
+  }
+
+  _peak(buffer) {
+    let peak = 0;
+    for (const v of buffer.getChannelData(0)) {
+      if (v > peak) peak = v; else if (-v > peak) peak = -v;
+    }
+    return peak;
+  }
+
+  /**
+   * Boucle d'un son importé : retire le silence des deux bouts et la toute fin
+   * d'un fondu, puis mêle les dernières secondes au début.
+   *
+   * Le mélange est écrit à la FIN du buffer et la boucle reprend juste après la
+   * partie déjà mêlée (`loopStart`) : au premier tour, le morceau commence donc
+   * normalement. Un fichier déjà plein jusqu'aux deux bouts (boucle préparée)
+   * garde sa durée et ne reçoit que la jointure courte.
+   */
+  _prepareLoop(rendered, cut) {
+    const rate = rendered.sampleRate;
+    const src  = rendered.getChannelData(0);
+    const W    = Math.round(rate * 0.05);
+    const windows = [];
+    for (let i = 0; i < src.length; i += W) {
+      const end = Math.min(src.length, i + W);
+      let sum = 0;
+      for (let j = i; j < end; j++) sum += src[j] * src[j];
+      windows.push(sum / (end - i));
+    }
+    const mean  = windows.reduce((a, b) => a + b, 0) / windows.length;
+    const above = level => power => power > mean * 10 ** (level / 10);
+    const first = windows.findIndex(above(SILENCE_DB));
+    if (first < 0) return { buffer: rendered, loopStart: 0 };   // fichier muet
+
+    const start  = first * W;
+    const sound  = Math.min(src.length, (windows.findLastIndex(above(SILENCE_DB)) + 1) * W);
+    const loud   = Math.min(src.length, (windows.findLastIndex(above(FADED_DB)) + 1) * W);
+    const end    = Math.max(loud, sound - Math.round(Math.min(MAX_FADE_CUT_SECONDS * rate, (sound - start) * 0.1)));
+    const length = end - start;
+
+    // Le remplissage des encodeurs (MP3 : quelques dizaines de ms) n'est pas un
+    // fondu : on le retire sans changer la jointure.
+    const faded = cut || src.length - end > 0.15 * rate;
+    const X = Math.floor(Math.min((faded ? SONG_CROSSFADE_SECONDS : SEAM_CROSSFADE_SECONDS) * rate, length * 0.1));
+
+    const out = src.slice(start, end);
+    for (let j = 0; j < X; j++) {
+      const theta = ((j + 0.5) / X) * (Math.PI / 2);
+      out[length - X + j] = out[length - X + j] * Math.cos(theta) + src[start + j] * Math.sin(theta);
+    }
+    const buffer = this.ctx.createBuffer(1, length, rate);
+    buffer.copyToChannel(out, 0);
+    return { buffer, loopStart: X / rate };
   }
 
   /**
@@ -575,3 +765,4 @@ class AudioEngine {
 window.AudioEngine = AudioEngine;
 window.NEUTRAL_MIX = NEUTRAL_MIX;
 window.normalizeMix = normalizeMix;
+window.GRAPHIC_FREQUENCIES = GRAPHIC_FREQUENCIES;

@@ -132,7 +132,14 @@ const MIX_SLIDERS = [
   { key: 'pan',  label: 'balance', min: -100, max: 100, step: 10, scale: 100 },
 ];
 
-const isNeutralMix = mix => MIX_SLIDERS.every(({ key }) => !mix[key]);
+const isNeutralMix = mix => !mix.pan
+  && (mix.graphic ? mix.bands : [mix.low, mix.mid, mix.high]).every(gain => !gain);
+
+/** 250 → « 250 », 4000 → « 4 k » */
+const shortHz = f => (f >= 1000 ? `${f / 1000}\u00a0k` : String(f));
+const fullHz  = f => (f >= 1000 ? `${f / 1000}\u00a0kHz` : `${f}\u00a0Hz`);
+
+const GRAPHIC_MAX_DB = 12;
 
 /** « −4 », « +3 », « 0 » : le vrai signe moins, de la largeur du plus. */
 const signed = v => (v < 0 ? '−' : v > 0 ? '+' : '') + Math.abs(v);
@@ -141,10 +148,12 @@ const balanceLabel = v => (v ? t(v < 0 ? 'balanceL' : 'balanceR', { n: Math.abs(
 
 /** « Aigu −4 · G 30 », vide si tout est neutre. */
 function mixSummary(mix) {
-  return MIX_SLIDERS.filter(({ key }) => mix[key]).map(({ key, label, scale }) => {
+  const parts = MIX_SLIDERS.filter(({ key }) => mix[key] && (key === 'pan' || !mix.graphic)).map(({ key, label, scale }) => {
     const v = Math.round(mix[key] * scale);
     return key === 'pan' ? balanceLabel(v) : `${t(label)}\u00a0${signed(v)}`;
-  }).join(' · ');
+  });
+  if (mix.graphic && mix.bands.some(Boolean)) parts.unshift(t('eqGraphicOn'));
+  return parts.join(' · ');
 }
 
 /** Pose `--value`, le pourcentage de la plage min..max. */
@@ -274,6 +283,49 @@ function bindSlider(slider, { onInput, onCommit }) {
   slider.addEventListener('change', commit);
 
   paintSlider(slider);
+}
+
+/**
+ * Curseur vertical d'une bande d'EQ. Seule la poignée se saisit : ailleurs, le
+ * doigt fait défiler la feuille. Le vrai <input> reste là pour le clavier et les
+ * lecteurs d'écran.
+ */
+function verticalSlider({ min, max, label, onInput, onCommit }) {
+  const input = h('input.eq-input', { type: 'range', min: String(min), max: String(max), step: '1', value: '0', 'aria-label': label });
+  const thumb = h('span.eq-thumb');
+  const el = h('div.eq-track', {}, h('span.eq-rail'), h('span.eq-fill'), input, thumb);
+  let drag = null;
+
+  const paint = (value, text) => {
+    input.value = String(value);
+    input.setAttribute('aria-valuetext', text);
+    el.style.setProperty('--at', (value - min) / (max - min));
+  };
+  const finish = e => {
+    if (e.pointerId !== drag?.id) return;
+    const { changed } = drag;
+    drag = null;
+    if (changed) onCommit();
+  };
+  thumb.addEventListener('pointerdown', e => {
+    if (drag) return;
+    thumb.setPointerCapture(e.pointerId);
+    // La course de la poignée est la hauteur du rail.
+    drag = { id: e.pointerId, y: e.clientY, from: Number(input.value), travel: el.firstElementChild.offsetHeight, changed: false };
+  });
+  thumb.addEventListener('pointermove', e => {
+    if (e.pointerId !== drag?.id) return;
+    const moved = (drag.y - e.clientY) / drag.travel * (max - min);
+    const value = Math.min(max, Math.max(min, Math.round(drag.from + moved)));
+    if (value === Number(input.value)) return;
+    drag.changed = true;
+    onInput(value);
+  });
+  thumb.addEventListener('pointerup', finish);
+  thumb.addEventListener('pointercancel', finish);
+  input.addEventListener('input', () => onInput(Number(input.value)));
+  input.addEventListener('change', onCommit);
+  return { el, input, paint };
 }
 
 /** « sand_drawing-v2.mp3 » → « Sand Drawing V2 » */
@@ -543,6 +595,7 @@ class BlanketApp {
     this.meta[id]   = { title: name, icon: iconName, category: CUSTOM_CATEGORY, custom: true };
     this.engine.register(id, { blob }, {
       maxSeconds: CUSTOM_MAX_SECONDS,
+      song: true,
       onTrim: () => this._snack(t('trimmed', { name: this._title(id), n: CUSTOM_MAX_SECONDS / 60 })),
     });
     $('customRows').appendChild(this._makeRow(id));
@@ -1014,7 +1067,29 @@ class BlanketApp {
 
   _makeMixerPanel(id) {
     const title = this._title(id);
-    const sliders = MIX_SLIDERS.map(({ key, label, min, max, step, scale }) => {
+    const graphic = Boolean(this.states[id].mix.graphic);
+    const mode = h('div.segmented', { role: 'radiogroup', 'aria-label': t('equalizer') },
+      [false, true].map(value => h('button.pressable' + (value === graphic ? '.selected' : ''), {
+        role: 'radio', 'aria-checked': String(value === graphic),
+        onclick: () => this._setEqualizer(id, value),
+      }, t('eqBands', { n: value ? GRAPHIC_FREQUENCIES.length : 3 }))));
+
+    const bands = !graphic ? [] : GRAPHIC_FREQUENCIES.map((frequency, i) => {
+      const slider = verticalSlider({
+        min: -GRAPHIC_MAX_DB, max: GRAPHIC_MAX_DB, label: `${fullHz(frequency)}, ${title}`,
+        onInput: gain => {
+          this._dropResetUndo(id);
+          const { mix } = this.states[id];
+          this._setMix(id, { ...mix, bands: mix.bands.map((old, at) => (at === i ? gain : old)) });
+        },
+        onCommit: () => this._saveSettings(),
+      });
+      const value = h('span.eq-value', { 'aria-hidden': 'true' });
+      return { slider, value, el: h('div.eq-band', { dataset: { band: String(i) } },
+        value, slider.el, h('span', { 'aria-hidden': 'true' }, shortHz(frequency))) };
+    });
+
+    const sliders = MIX_SLIDERS.filter(({ key }) => !graphic || key === 'pan').map(({ key, label, min, max, step, scale }) => {
       const slider = h('input.m3-slider.from-zero', {
         type: 'range', min: String(min), max: String(max), step: String(step), dataset: { key },
         'aria-label': `${t(label)}, ${title}`, style: `--zero: ${-min * 100 / (max - min)}%`,
@@ -1030,7 +1105,22 @@ class BlanketApp {
       return { key, scale, slider, value, el: h('div.mixer-band', {}, h('span', { 'aria-hidden': 'true' }, t(label)), slider, value) };
     });
     const reset = h('button.text-button.mixer-reset.pressable', { onclick: () => this._resetMix(id) }, t('reset'));
-    return { sliders, reset, el: h('div.mixer-panel', { role: 'group', 'aria-label': title }, sliders.map(s => s.el), reset) };
+    const el = h('div.mixer-panel', { role: 'group', 'aria-label': title }, mode,
+      graphic && h('div.eq-graphic', {}, bands.map(b => b.el)), sliders.map(s => s.el), reset);
+    return { graphic, mode, bands, sliders, reset, el };
+  }
+
+  /** Passe à l'EQ 5 bandes ou revient à 3 ; chacun garde ses réglages. */
+  _setEqualizer(id, graphic) {
+    const mix = this.states[id]?.mix;
+    if (!mix || Boolean(mix.graphic) === graphic) return;
+    this._dropResetUndo(id);
+    // La première fois, on part de ce qu'on entend déjà plutôt que de zéro.
+    const { low, mid, high } = mix;
+    const bands = mix.bands ?? [low, Math.round(low / 2), mid, Math.round(high / 2), high];
+    this._setMix(id, { ...mix, bands, graphic });
+    this._saveSettings();
+    this._haptic('tick');
   }
 
   _setMix(id, mix) {
@@ -1048,6 +1138,17 @@ class BlanketApp {
     if (!r || !mix) return;
     r.summary.textContent = mixSummary(mix);
     if (!r.panel) return;
+    if (r.panel.graphic !== Boolean(mix.graphic)) {
+      const focused = r.panel.mode.contains(document.activeElement);
+      const old = r.panel.el;
+      r.panel = this._makeMixerPanel(id);
+      old.replaceWith(r.panel.el);
+      if (focused) r.panel.mode.querySelector('.selected').focus({ preventScroll: true });
+    }
+    r.panel.bands.forEach(({ slider, value }, i) => {
+      value.textContent = signed(mix.bands[i]);
+      slider.paint(mix.bands[i], `${signed(mix.bands[i])}\u00a0dB`);
+    });
     r.panel.sliders.forEach(({ key, scale, slider, value }) => {
       const v = Math.round(mix[key] * scale);
       const db = `${signed(v)}\u00a0dB`;
@@ -1067,7 +1168,7 @@ class BlanketApp {
     const previous = this.states[id]?.mix;
     if (!previous) return;
     const apply = mix => { this._setMix(id, mix); this._saveSettings(); };
-    apply(NEUTRAL_MIX);
+    apply({ ...NEUTRAL_MIX, ...(previous.graphic && { graphic: true, bands: [] }) });
     this._haptic('tick');
     const undo = () => apply(previous);
     this._resetUndo = { id, undo };
