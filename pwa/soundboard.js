@@ -150,9 +150,9 @@ class SoundBoard {
   constructor({ volume = 0.5, onState } = {}) {
     this.volume  = volume;
     this.onState = onState;          // (id, joue) à chaque début et fin
-    this.sources = new Map();        // id → { blob } ou {} (effet calculé)
     this.buffers = new Map();        // id → promesse d'AudioBuffer
-    this.voices  = new Map();        // id → { node, gain }
+    this.voices  = new Map();        // id → { node, gain, level }
+    this.tuned   = new Map();        // id → { volume, mix }, seulement pour les effets réglés
     const Ctor = window.AudioContext || window.webkitAudioContext;
     this.ctx = new Ctor({ latencyHint: 'interactive' });
     this.output = this.ctx.createGain();
@@ -169,6 +169,18 @@ class SoundBoard {
   remove(id) {
     this.stop(id);
     this.buffers.delete(id);
+    this.tuned.delete(id);
+  }
+
+  settings(id) { return this.tuned.get(id) ?? { volume: 1, mix: normalizeMix() }; }
+
+  /** Règle un effet ; s'entend à l'appui suivant. */
+  tune(id, settings) {
+    const volume = settings?.volume;
+    this.tuned.set(id, {
+      volume: Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : 1,
+      mix: normalizeMix(settings?.mix),
+    });
   }
 
   async _load(id, blob) {
@@ -192,21 +204,42 @@ class SoundBoard {
   async press(id) {
     const playing = this.voices.get(id);
     if (playing && playing.node.buffer.duration > BOARD_LONG_SECONDS) { this.stop(id); return; }
+    await this.play(id);
+  }
 
+  /** Joue l'effet depuis le début, avec ses réglages. */
+  async play(id) {
     const buffer = await this.buffers.get(id);
     if (!buffer || this.closed) return;
     if (this.ctx.state !== 'running') await this.ctx.resume();
     if (this.closed || !this.buffers.has(id)) return;
 
     this.stop(id);
+    const { volume, mix } = this.settings(id);
     const node = this.ctx.createBufferSource();
     const gain = this.ctx.createGain();
     node.buffer = buffer;
-    node.connect(gain);
-    gain.connect(this.output);
-    const voice = { node, gain };
+    const chain = [node];
+    for (const { filters, gains } of Object.values(EQUALIZERS)) {
+      const values = gains(mix);
+      if (!values.some(Boolean)) continue;
+      filters.forEach(({ type, frequency, Q = 1 }, i) => {
+        chain.push(new BiquadFilterNode(this.ctx, { type, frequency, Q, gain: values[i] }));
+      });
+    }
+    let makeup = 1;
+    if (mix.pan) {
+      chain.push(new StereoPannerNode(this.ctx, { pan: mix.pan }));
+      if (buffer.numberOfChannels === 1) makeup = PAN_MAKEUP;
+    }
+    chain.push(gain, this.output);
+    chain.reduce((from, to) => from.connect(to));
+    // Un EQ poussé ne doit pas faire saturer la sortie.
+    const loudest = BOARD_PEAK * eqBoost(mix) * makeup * Math.max(this.volume, 0.001) * Math.max(volume, 0.001);
+    const level = gain.gain.value = volume * makeup * Math.min(1, 1 / loudest);
+    const voice = { node, gain, level };
     node.onended = () => {
-      gain.disconnect();
+      chain.slice(0, -1).forEach(n => n.disconnect());
       if (this.voices.get(id) !== voice) return;
       this.voices.delete(id);
       this.onState?.(id, false);
@@ -221,7 +254,7 @@ class SoundBoard {
     if (!voice) return;
     this.voices.delete(id);
     const now = this.ctx.currentTime;
-    voice.gain.gain.setValueAtTime(1, now);
+    voice.gain.gain.setValueAtTime(voice.level, now);
     voice.gain.gain.linearRampToValueAtTime(0, now + 0.02);
     voice.node.stop(now + 0.03);
     this.onState?.(id, false);

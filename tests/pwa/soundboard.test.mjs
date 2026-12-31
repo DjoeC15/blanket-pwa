@@ -147,19 +147,106 @@ describe('table de bruitages', () => {
     assert.equal((await voices()).length, 1);
   });
 
-  test('modifier : renommer et supprimer, sans jouer', async () => {
-    await open();
-    assert.ok(await page.evaluate(() => app._board.edit.classList.contains('hidden')), 'rien à modifier');
-    await addFiles(['rire.wav', 1]);
+  /** Ouvre les réglages de la touche `index` par de vrais appuis. */
+  const openPad = async index => {
     await page.tap(...await center('.board-head .text-button'));
-    await page.tap(...await center('.board-pad.own'));
+    await page.tap(...await center('.board-pad', index));
+  };
+
+  test('supprimer un bruitage importé, avec ses réglages, sans le jouer', async () => {
+    await open();
+    await addFiles(['rire.wav', 1]);
+    await openPad(8);
     assert.deepEqual(await voices(), []);
+    await page.evaluate(() => { const [id] = app.pads.keys(); app._board.audio.tune(id, { volume: 0.5 }); });
+    await page.tap(...await center('.pad-actions .icon-button'));
     assert.equal(await page.evaluate(() => document.querySelectorAll('.popup-menu button').length), 3);
     await page.evaluate(() => document.querySelectorAll('.popup-menu button')[2].click());
     await page.settle();
     await page.evaluate(() => document.querySelector('.dialog .danger').click());
     await page.settle();
-    assert.deepEqual(await page.evaluate(async () => [app.pads.size, (await app._db.getAll()).length, app._board.editing]), [0, 0, false]);
+    assert.deepEqual(await page.evaluate(async () => [
+      app.pads.size, (await app._db.getAll()).length, localStorage.blanket_board, app._stack.length,
+    ]), [0, 0, '{}', 1], 'il reste la table');
+  });
+
+  test('régler un effet fourni : gardé au redémarrage, rejoué au relâchement', async () => {
+    await open();
+    await openPad(1);
+    assert.equal(await page.evaluate(() => document.querySelector('.pad-actions .icon-button')), null, 'un effet fourni ne se supprime pas');
+    await page.evaluate(() => {
+      const set = (el, v) => { el.value = v; el.dispatchEvent(new Event('input')); el.dispatchEvent(new Event('change')); };
+      set(document.querySelector('.pad-settings .board-volume input'), 50);
+      set(document.querySelector('.pad-settings [data-key=pan]'), -40);
+      document.querySelectorAll('.pad-settings .segmented button')[1].click();
+      set(document.querySelectorAll('.pad-settings .eq-input')[4], 6);
+    });
+    await page.waitFor(() => app._board.audio.voices.has('buzzer'));
+    assert.equal(await page.evaluate(() => document.querySelectorAll('.pad-settings .eq-band').length), 5);
+    await page.load({ keepStorage: true });
+    await open();
+    assert.deepEqual(await page.evaluate(() => app._board.audio.settings('buzzer')), {
+      volume: 0.25, mix: { pan: -0.4, low: 0, mid: 0, high: 0, bands: [0, 0, 0, 0, 6], graphic: true },
+    });
+    assert.deepEqual(await page.evaluate(() => [app._board.audio.settings('ding').volume, app.states.rain.mix.pan]), [1, 0]);
+  });
+
+  test('réinitialiser, puis fermer la feuille arrête l’écoute', async () => {
+    await open();
+    await page.evaluate(() => app._board.audio.tune('applause', { volume: 0.5, mix: { low: -6, pan: 0.5 } }));
+    await openPad(2);
+    await page.evaluate(() => document.querySelector('.mixer-reset').click());
+    await page.waitFor(() => app._board.audio.voices.has('applause'));
+    assert.deepEqual(await page.evaluate(() => app._board.audio.settings('applause')),
+      { volume: 0.5, mix: { pan: 0, low: 0, mid: 0, high: 0 } }, 'le volume reste');
+    await page.evaluate(() => app._closeTop());
+    await page.settle();
+    assert.deepEqual(await voices(), []);
+  });
+
+  test('le volume et l’EQ d’un effet s’entendent, sans saturer', async () => {
+    await open();
+    const levels = await page.evaluate(async () => {
+      const { audio } = app._board;
+      audio.setVolume(1);
+      const listen = async settings => {
+        audio.tune('buzzer', settings);
+        await audio.play('buzzer');
+        const probe = audio.ctx.createAnalyser();
+        probe.fftSize = 8192;
+        audio.voices.get('buzzer').gain.connect(probe);
+        await new Promise(r => setTimeout(r, 450));
+        const data = new Float32Array(8192);
+        probe.getFloatTimeDomainData(data);
+        return [Math.sqrt(data.reduce((a, v) => a + v * v, 0) / 8192), Math.max(...data.map(Math.abs))];
+      };
+      return [await listen({}), await listen({ volume: 0.25 }), await listen({ mix: { low: -12 } }),
+        await listen({ mix: { bands: [12, 12, 12, 12, 12], graphic: true } })];
+    });
+    const [plain, quiet, thin, boosted] = levels;
+    assert.ok(Math.abs(quiet[0] / plain[0] - 0.25) < 0.05, `volume : ${quiet[0] / plain[0]}`);
+    assert.ok(thin[0] < plain[0] * 0.8, 'grave retiré');
+    assert.ok(boosted[1] <= 1, `crête ${boosted[1]}`);
+  });
+
+  test('mettre un son de « Mes sons » sur une touche', async () => {
+    await open();
+    await addFiles(['pluie_perso.wav', 1]);
+    await page.evaluate(() => {
+      const { blob } = [...app.pads.values()][0];
+      app._mountCustomSound({ id: 'custom_1', name: 'Mon piano', blob, icon: 'piano' });
+    });
+    await page.tap(...await center('.board-pad.add'));
+    await page.evaluate(() => document.querySelectorAll('.popup-menu button')[1].click());
+    await page.settle();
+    await page.tap(...await center('.dialog .radio-row'));
+    await page.waitFor(() => app.pads.size === 2);
+    const [name, iconName, played] = await page.evaluate(async () => {
+      const { id, name, icon } = [...app.pads.values()][1];
+      await app._board.audio.press(id);
+      return [name, icon, app._board.audio.voices.has(id)];
+    });
+    assert.deepEqual([name, iconName, played], ['Mon piano', 'piano', true]);
   });
 
   test('un fichier illisible prévient ; quitter la table libère le contexte', async () => {

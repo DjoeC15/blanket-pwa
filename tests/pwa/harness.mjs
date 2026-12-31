@@ -218,7 +218,7 @@ export async function launch() {
     await touch('touchCancel', []).catch(() => {});
     // La page quittée sauvegarde en passant à l'arrière-plan, parfois après le
     // démarrage de la suivante : on l'en empêche, sinon ses réglages y fuient.
-    if (!keepStorage) await evaluate(() => { if (window.app) app._saveJSON = () => {}; });
+    await evaluate(() => { if (window.app) app._saveJSON = () => {}; });
     await send('Page.navigate', { url: 'about:blank' });
     if (!keepStorage) await send('Storage.clearDataForOrigin', { origin, storageTypes: 'indexeddb' });
     await send('Page.navigate', { url: `${origin}/pwa/index.html${keepStorage ? '' : '?vierge'}` });

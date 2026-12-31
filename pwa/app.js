@@ -42,6 +42,7 @@ const CATEGORIES      = [...new Set(SOUNDS.map(s => s.category)), CUSTOM_CATEGOR
 const SOUND_PATH   = '../data/resources/sounds/';
 const PRESETS_KEY  = 'blanket_presets';
 const SETTINGS_KEY = 'blanket_settings';
+const BOARD_KEY    = 'blanket_board';       // réglages des bruitages : id → { volume, mix }
 const UI_KEY       = 'blanket_ui';          // lu aussi par le script en tête d'index.html
 
 const APP_VERSION = '1.1.1';
@@ -155,6 +156,13 @@ function mixSummary(mix) {
   });
   if (mix.graphic && mix.bands.some(Boolean)) parts.unshift(t('eqGraphicOn'));
   return parts.join(' · ');
+}
+
+/** Change d'EQ. La première fois, on part de ce qu'on entend déjà plutôt que de zéro. */
+function withEqualizer(mix, graphic) {
+  const { low, mid, high } = mix;
+  const bands = mix.bands ?? [low, Math.round(low / 2), mid, Math.round(high / 2), high];
+  return { ...mix, bands, graphic };
 }
 
 /** Pose `--value`, le pourcentage de la plage min..max. */
@@ -1071,23 +1079,32 @@ class BlanketApp {
   }
 
   _makeMixerPanel(id) {
-    const title = this._title(id);
-    const graphic = Boolean(this.states[id].mix.graphic);
+    return this._mixPanel(this._title(id), {
+      get: () => this.states[id]?.mix,
+      set: mix => { this._dropResetUndo(id); this._setMix(id, mix); },
+      commit: () => this._saveSettings(),
+      setGraphic: graphic => this._setEqualizer(id, graphic),
+      reset: () => this._resetMix(id),
+    });
+  }
+
+  /** EQ (3 ou 5 bandes) et balance d'un son d'ambiance ou d'un bruitage. */
+  _mixPanel(title, target) {
+    const graphic = Boolean(target.get().graphic);
     const mode = h('div.segmented', { role: 'radiogroup', 'aria-label': t('equalizer') },
       [false, true].map(value => h('button.pressable' + (value === graphic ? '.selected' : ''), {
         role: 'radio', 'aria-checked': String(value === graphic),
-        onclick: () => this._setEqualizer(id, value),
+        onclick: () => target.setGraphic(value),
       }, t('eqBands', { n: value ? GRAPHIC_FREQUENCIES.length : 3 }))));
 
     const bands = !graphic ? [] : GRAPHIC_FREQUENCIES.map((frequency, i) => {
       const slider = verticalSlider({
         min: -GRAPHIC_MAX_DB, max: GRAPHIC_MAX_DB, label: `${fullHz(frequency)}, ${title}`,
         onInput: gain => {
-          this._dropResetUndo(id);
-          const { mix } = this.states[id];
-          this._setMix(id, { ...mix, bands: mix.bands.map((old, at) => (at === i ? gain : old)) });
+          const mix = target.get();
+          target.set({ ...mix, bands: mix.bands.map((old, at) => (at === i ? gain : old)) });
         },
-        onCommit: () => this._saveSettings(),
+        onCommit: () => target.commit(),
       });
       const value = h('span.eq-value', { 'aria-hidden': 'true' });
       return { slider, value, el: h('div.eq-band', { dataset: { band: String(i) } },
@@ -1101,15 +1118,12 @@ class BlanketApp {
       });
       const value = h('span.mixer-value', { 'aria-hidden': 'true' });
       bindSlider(slider, {
-        onInput: v => {
-          this._dropResetUndo(id);
-          this._setMix(id, { ...this.states[id]?.mix, [key]: v / scale });
-        },
-        onCommit: () => this._saveSettings(),
+        onInput: v => target.set({ ...target.get(), [key]: v / scale }),
+        onCommit: () => target.commit(),
       });
       return { key, scale, slider, value, el: h('div.mixer-band', {}, h('span', { 'aria-hidden': 'true' }, t(label)), slider, value) };
     });
-    const reset = h('button.text-button.mixer-reset.pressable', { onclick: () => this._resetMix(id) }, t('reset'));
+    const reset = h('button.text-button.mixer-reset.pressable', { onclick: () => target.reset() }, t('reset'));
     const el = h('div.mixer-panel', { role: 'group', 'aria-label': title }, mode,
       graphic && h('div.eq-graphic', {}, bands.map(b => b.el)), sliders.map(s => s.el), reset);
     return { graphic, mode, bands, sliders, reset, el };
@@ -1120,10 +1134,7 @@ class BlanketApp {
     const mix = this.states[id]?.mix;
     if (!mix || Boolean(mix.graphic) === graphic) return;
     this._dropResetUndo(id);
-    // La première fois, on part de ce qu'on entend déjà plutôt que de zéro.
-    const { low, mid, high } = mix;
-    const bands = mix.bands ?? [low, Math.round(low / 2), mid, Math.round(high / 2), high];
-    this._setMix(id, { ...mix, bands, graphic });
+    this._setMix(id, withEqualizer(mix, graphic));
     this._saveSettings();
     this._haptic('tick');
   }
@@ -1142,19 +1153,23 @@ class BlanketApp {
     const mix = this.states[id]?.mix;
     if (!r || !mix) return;
     r.summary.textContent = mixSummary(mix);
-    if (!r.panel) return;
-    if (r.panel.graphic !== Boolean(mix.graphic)) {
-      const focused = r.panel.mode.contains(document.activeElement);
-      const old = r.panel.el;
-      r.panel = this._makeMixerPanel(id);
-      old.replaceWith(r.panel.el);
-      if (focused) r.panel.mode.querySelector('.selected').focus({ preventScroll: true });
+    if (r.panel) r.panel = this._paintMixPanel(r.panel, mix, () => this._makeMixerPanel(id), r.toggle);
+  }
+
+  /** Affiche `mix` ; rend le panneau, reconstruit par `remake` si l'EQ a changé. */
+  _paintMixPanel(panel, mix, remake, fallbackFocus) {
+    if (panel.graphic !== Boolean(mix.graphic)) {
+      const focused = panel.mode.contains(document.activeElement);
+      const old = panel.el;
+      panel = remake();
+      old.replaceWith(panel.el);
+      if (focused) panel.mode.querySelector('.selected').focus({ preventScroll: true });
     }
-    r.panel.bands.forEach(({ slider, value }, i) => {
+    panel.bands.forEach(({ slider, value }, i) => {
       value.textContent = signed(mix.bands[i]);
       slider.paint(mix.bands[i], `${signed(mix.bands[i])}\u00a0dB`);
     });
-    r.panel.sliders.forEach(({ key, scale, slider, value }) => {
+    panel.sliders.forEach(({ key, scale, slider, value }) => {
       const v = Math.round(mix[key] * scale);
       const db = `${signed(v)}\u00a0dB`;
       slider.value = v;
@@ -1163,9 +1178,10 @@ class BlanketApp {
       slider.setAttribute('aria-valuetext', key !== 'pan' ? db
         : t(v < 0 ? 'balanceLeft' : v > 0 ? 'balanceRight' : 'balanceCenter', { n: Math.abs(v) }));
     });
-    // Un bouton désactivé perd le focus : on le rend à celui de la ligne.
-    if (isNeutralMix(mix) && document.activeElement === r.panel.reset) r.toggle.focus({ preventScroll: true });
-    r.panel.reset.disabled = isNeutralMix(mix);
+    // Un bouton désactivé perd le focus : on le rend à un voisin.
+    if (isNeutralMix(mix) && document.activeElement === panel.reset) fallbackFocus.focus({ preventScroll: true });
+    panel.reset.disabled = isNeutralMix(mix);
+    return panel;
   }
 
   /** EQ et balance seulement : le volume n'est pas un réglage à défaire. */
@@ -1364,10 +1380,11 @@ class BlanketApp {
         onState: (id, playing) => this._board?.buttons.get(id)?.classList.toggle('playing', playing),
       });
     } catch (_) { this._snack(t('audioUnavailable')); return; }
+    Object.entries(this._loadJSON(BOARD_KEY, {})).forEach(([id, settings]) => audio.tune(id, settings));
     BOARD_EFFECTS.forEach(({ id }) => audio.add(id));
     this.pads.forEach(({ id, blob }) => audio.add(id, blob));
 
-    const board = this._board = { audio, buttons: new Map(), grid: null, edit: null, editing: false };
+    const board = this._board = { audio, buttons: new Map(), grid: null, edit: null, hint: null, editing: false };
     this._screen('soundboard', body => {
       board.grid = h('div.board-grid');
       const slider = h('input.m3-slider', {
@@ -1378,8 +1395,9 @@ class BlanketApp {
       board.edit = h('button.text-button.pressable', {
         onclick: () => { board.editing = !board.editing; this._renderBoard(); },
       });
+      board.hint = h('p.help-intro');
       body.append(
-        h('div.board-head', {}, h('p.help-intro', {}, t('boardHint')), board.edit),
+        h('div.board-head', {}, board.hint, board.edit),
         board.grid,
         h('div.board-foot', {},
           h('label.board-volume', {}, icon('volume_up'), slider),
@@ -1396,13 +1414,11 @@ class BlanketApp {
   _renderBoard() {
     const board = this._board;
     if (!board) return;
-    if (!this.pads.size) board.editing = false;
     board.buttons.clear();
     const pad = (id, title, iconName, own) => {
       const button = h('button.board-pad.pressable' + (own ? '.own' : ''), {
-        disabled: board.editing && !own,
-        onclick: () => (board.editing ? this._padMenu(id, button) : this._pressPad(id, title)),
-      }, icon(iconName), h('span.board-name', {}, title), board.editing && own && icon('edit'));
+        onclick: () => (board.editing ? this._openPad(id) : this._pressPad(id, title)),
+      }, icon(iconName), h('span.board-name', {}, title), board.editing && icon('tune'));
       button.classList.toggle('playing', board.audio.voices.has(id));
       board.buttons.set(id, button);
       return button;
@@ -1410,9 +1426,9 @@ class BlanketApp {
     board.grid.replaceChildren(
       ...BOARD_EFFECTS.map(e => pad(e.id, t('fx.' + e.id), e.icon, false)),
       ...[...this.pads.values()].map(p => pad(p.id, p.name, p.icon, true)),
-      h('button.board-pad.add.pressable', { onclick: () => $('boardFile').click() },
+      h('button.board-pad.add.pressable', { onclick: e => this._addPadMenu(e.currentTarget) },
         icon('add'), h('span.board-name', {}, t('boardAdd'))));
-    board.edit.classList.toggle('hidden', !this.pads.size);
+    board.hint.textContent = t(board.editing ? 'boardEditHint' : 'boardHint');
     board.edit.textContent = t(board.editing ? 'boardDone' : 'boardEdit');
   }
 
@@ -1421,11 +1437,31 @@ class BlanketApp {
     this._board.audio.press(id).catch(() => this._snack(t('couldntLoad', { name: title })));
   }
 
-  async _addPads(files) {
+  _addPadMenu(anchor) {
+    if (!this.custom.size) { $('boardFile').click(); return; }
+    this._menu(anchor, [
+      { icon: 'audio_file', label: t('importSound'), action: () => $('boardFile').click() },
+      { icon: 'library_music', label: t('boardFromMine'), action: () => this._pickOwnSound() },
+    ]);
+  }
+
+  /** Met un son de « Mes sons » sur une touche. C'est une copie : l'un peut être supprimé sans l'autre. */
+  _pickOwnSound() {
+    const dlg = this._dialog({
+      title: t('boardFromMine'),
+      body: [h('div.radio-list', {}, [...this.custom.values()].map(({ name, icon: iconName, blob }) =>
+        h('button.radio-row.pressable', {
+          onclick: () => { dlg.close(); this._addPads([blob], { name: name.slice(0, 40), icon: iconName }); },
+        }, icon(iconName), h('span', {}, name))))],
+      actions: [{ label: t('cancel') }],
+    });
+  }
+
+  async _addPads(files, { name, icon: iconName = 'music_note' } = {}) {
     for (const [i, file] of files.entries()) {
       const record = {
-        id: `pad_${Date.now()}_${i}`, pad: true, blob: file, icon: 'music_note',
-        name: cleanFileName(file.name).slice(0, 40),
+        id: `pad_${Date.now()}_${i}`, pad: true, blob: file, icon: iconName,
+        name: name ?? cleanFileName(file.name).slice(0, 40),
       };
       try { await this._db.add(record); }
       catch (_) { this._snack(t('couldNotSave')); break; }
@@ -1435,11 +1471,61 @@ class BlanketApp {
     this._renderBoard();
   }
 
-  _padMenu(id, anchor) {
+  /** Réglages d'une touche. Chaque réglage relâché rejoue l'effet, pour l'entendre. */
+  _openPad(id) {
+    const { audio } = this._board;
+    const own = this.pads.get(id);
+    const title = own?.name ?? t('fx.' + id);
+    const settings = () => audio.settings(id);
+    const save = () => this._saveJSON(BOARD_KEY, Object.fromEntries(audio.tuned));
+    const replay = () => audio.play(id).catch(() => this._snack(t('couldntLoad', { name: title })));
+
+    this._sheet(title, (body, close) => {
+      let panel;
+      const paint = () => { panel = this._paintMixPanel(panel, settings().mix, makePanel, listen); };
+      const change = mix => { audio.tune(id, { ...settings(), mix }); paint(); };
+      const makePanel = () => this._mixPanel(title, {
+        get: () => settings().mix,
+        set: change,
+        commit: () => { save(); replay(); },
+        setGraphic: graphic => { change(withEqualizer(settings().mix, graphic)); save(); this._haptic('tick'); },
+        reset: () => {
+          const { graphic } = settings().mix;
+          change({ ...NEUTRAL_MIX, ...(graphic && { graphic: true, bands: [] }) });
+          save();
+          replay();
+        },
+      });
+
+      const percent = volumeToPercent(settings().volume);
+      const label = h('span.volume-label', {}, percent + '%');
+      const slider = h('input.m3-slider', {
+        type: 'range', min: '0', max: '100', value: String(percent), 'aria-label': t('volumeOf', { name: title }),
+      });
+      bindSlider(slider, {
+        onInput: v => { audio.tune(id, { ...settings(), volume: percentToVolume(v) }); label.textContent = v + '%'; },
+        onCommit: () => { save(); replay(); },
+      });
+      const listen = h('button.tonal-button.pressable', { onclick: replay }, icon('play_arrow'), t('boardListen'));
+      panel = makePanel();
+      body.append(h('div.pad-settings', {},
+        h('div.board-volume', {}, icon('volume_up'), slider, label),
+        panel.el,
+        h('div.pad-actions', {}, listen, own && h('button.icon-button.pressable', {
+          'aria-label': t('optionsOf', { name: title }),
+          onclick: e => this._padMenu(id, e.currentTarget, close),
+        }, icon('more_vert')))));
+      paint();
+      return () => audio.stop(id);
+    });
+  }
+
+  _padMenu(id, anchor, close) {
     const record = this.pads.get(id);
     const save = changes => {
       Object.assign(record, changes);
       this._db.put(record).catch(() => this._snack(t('couldNotSaveChanges')));
+      close();
       this._renderBoard();
     };
     this._menu(anchor, [
@@ -1459,8 +1545,10 @@ class BlanketApp {
         title: t('deleteSoundQ'),
         body: [h('p.dialog-body', {}, t('boardDeleteBody', { name: record.name }))],
         actions: [{ label: t('cancel') }, { label: t('delete'), danger: true, onClick: () => {
+          close();
           this.pads.delete(id);
-          this._board?.audio.remove(id);
+          this._board.audio.remove(id);
+          this._saveJSON(BOARD_KEY, Object.fromEntries(this._board.audio.tuned));
           this._db.remove(id).catch(() => this._snack(t('couldNotSaveChanges')));
           this._renderBoard();
         } }],
