@@ -45,7 +45,7 @@ const SETTINGS_KEY = 'blanket_settings';
 const BOARD_KEY    = 'blanket_board';       // réglages des bruitages : id → { volume, mix }
 const UI_KEY       = 'blanket_ui';          // lu aussi par le script en tête d'index.html
 
-const APP_VERSION = '1.1.1';
+const APP_VERSION = '1.2.0';
 
 // Durée gardée en mémoire pour un son importé. Les bruits intégrés sont coupés
 // à 45 s sans que ça s'entende ; un fichier importé doit être joué en entier.
