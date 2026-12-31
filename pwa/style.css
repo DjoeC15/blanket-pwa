@@ -1090,3 +1090,55 @@ body.overlay-open .snackbar { bottom: calc(var(--inset-bottom) + 16px); z-index:
 
 a.credit-link { color: inherit; text-decoration: none; }
 .credit-link > .icon:last-child { font-size: 20px; color: var(--on-surface-variant); }
+
+/* ─── Table de bruitages ──────────────────────────────────────────── */
+
+.board-head { display: flex; align-items: center; gap: 8px; padding-right: 8px; }
+.board-head .help-intro { flex: 1; }
+.board-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; padding: 8px 16px 16px; }
+.board-pad {
+  min-height: 104px;
+  padding: 12px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border-radius: 20px;
+  background: var(--surface-high);
+  color: var(--on-surface);
+  touch-action: manipulation;
+  user-select: none;
+}
+.board-pad .icon { font-size: 32px; color: var(--primary); }
+.board-pad.own { background: var(--primary-container); color: var(--on-primary-container); }
+.board-pad.own .icon { color: inherit; }
+.board-pad.add { background: none; border: 1px dashed var(--outline); }
+.board-pad.playing { background: var(--primary); color: var(--on-primary); }
+.board-pad.playing .icon { color: inherit; }
+.board-pad .board-name + .icon { position: absolute; top: 8px; right: 8px; font-size: 18px; }
+.board-name {
+  max-width: 100%;
+  font-size: 14px;
+  line-height: 18px;
+  text-align: center;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+/* Toujours sous le pouce, même quand la grille défile. */
+.board-foot {
+  position: sticky;
+  bottom: calc(-24px - var(--inset-bottom));
+  padding: 8px 16px calc(24px + var(--inset-bottom));
+  margin-bottom: calc(-24px - var(--inset-bottom));
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  background: var(--surface);
+}
+.board-foot .tonal-button { flex: none; }
+.board-volume { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; color: var(--on-surface-variant); }
+.board-volume .m3-slider { height: 48px; min-width: 0; }

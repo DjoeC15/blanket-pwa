@@ -49,6 +49,16 @@ const SILENCE_DB = -40;
 const FADED_DB   = -20;
 const MAX_FADE_CUT_SECONDS = 10;
 
+// Mise à niveau d'un son importé, une fois pour toutes au décodage. Une chanson
+// du commerce est environ 15 dB plus forte que les ambiances fournies (-26 à
+// -36 dB) et varie de plus de 20 dB : forte, elle les couvre ; douce, elle les
+// laisse revenir. On réduit donc ces écarts, lentement pour que ça ne s'entende
+// pas, puis on la ramène au niveau des autres sons (voir _level).
+const LEVEL_TARGET_DB = -30;
+const LEVEL_RATIO = 0.7;               // part des écarts de niveau supprimée
+const LEVEL_RANGE_DB = [-15, 12];      // baisse et hausse maximales
+const LEVEL_WINDOW_SECONDS = 2;
+
 // Fondu au démarrage / à l'arrêt d'un son, pour éviter les clics.
 const FADE_SECONDS = 0.25;
 
@@ -112,7 +122,7 @@ const PAN_MAKEUP = Math.SQRT2;
 // Version du format de cache PCM. À incrémenter si l'une des constantes
 // ci-dessus, le down-mix ou le format de clé changent : les entrées d'une
 // autre version sont purgées à l'ouverture du cache.
-const PCM_CACHE_VERSION = 3;
+const PCM_CACHE_VERSION = 4;
 
 /**
  * Sortie audio.
@@ -667,8 +677,51 @@ class AudioEngine {
 
     const rendered = await off.startRendering();
     return song
-      ? this._prepareLoop(rendered, trimming)
+      ? this._prepareLoop(this._level(rendered), trimming)
       : { buffer: this._foldLoop(rendered, crossfade), loopStart: 0 };
+  }
+
+  /**
+   * Met un son importé au niveau des sons fournis (modifie le buffer). Fait
+   * avant la boucle : ses deux bouts, mêlés ensuite, ont déjà le bon niveau.
+   */
+  _level(buffer) {
+    const data = buffer.getChannelData(0);
+    const W = Math.round(buffer.sampleRate * 0.05);
+    const power = [];
+    for (let i = 0; i < data.length; i += W) {
+      const end = Math.min(data.length, i + W);
+      let sum = 0;
+      for (let j = i; j < end; j++) sum += data[j] * data[j];
+      power.push(sum / (end - i));
+    }
+    const average = values => values.reduce((a, b) => a + b, 0) / values.length;
+    const mean = average(power);
+    if (!mean) return buffer;                                   // fichier muet
+
+    /** Moyenne glissante centrée : le gain bouge avant et après, sans à-coup. */
+    const smooth = (values, seconds) => {
+      const reach = Math.round(seconds / 2 / 0.05);
+      const sums = [0];
+      values.forEach(v => sums.push(sums.at(-1) + v));
+      return values.map((_, i) => {
+        const from = Math.max(0, i - reach), to = Math.min(values.length, i + reach + 1);
+        return (sums[to] - sums[from]) / (to - from);
+      });
+    };
+    const [down, up] = LEVEL_RANGE_DB;
+    const gains = smooth(smooth(power, LEVEL_WINDOW_SECONDS).map(p =>
+      Math.min(up, Math.max(down, -LEVEL_RATIO * 10 * Math.log10(p / mean + 1e-12)))), LEVEL_WINDOW_SECONDS / 2)
+      .map(db => 10 ** (db / 20));
+
+    const audible = power.map((p, i) => p * gains[i] ** 2).filter((_, i) => power[i] > mean * 10 ** (SILENCE_DB / 10));
+    const scale = 10 ** (LEVEL_TARGET_DB / 20) / Math.sqrt(average(audible));
+    for (let i = 0; i < data.length; i++) {
+      const at = Math.max(0, i / W - 0.5), k = Math.min(gains.length - 1, Math.floor(at));
+      const next = gains[Math.min(gains.length - 1, k + 1)];
+      data[i] *= scale * (gains[k] + (next - gains[k]) * (at - k));
+    }
+    return buffer;
   }
 
   _peak(buffer) {

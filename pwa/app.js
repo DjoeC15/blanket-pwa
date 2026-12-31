@@ -70,6 +70,7 @@ const TIMER_CHOICES = [15, 30, 45, 60, 120];
 const TIMER_FADE_MS = 60 * 1000;
 
 const DEFAULT_UI = {
+  boardVolume: 70,             // table de bruitages, en % de curseur
   mode: 'dark', palette: 'navy', black: false, haptics: true, lang: 'system', seenHelp: false,
   timerMinutes: 30, timerFade: true,
 };
@@ -374,6 +375,8 @@ class BlanketApp {
     this.meta         = {};          // id → { title, icon, category, custom }
     this.rows         = {};          // id → références DOM de la ligne
     this.custom       = new Map();   // id → enregistrement IndexedDB
+    this.pads         = new Map();   // bruitages importés : id → enregistrement IndexedDB
+    this._board       = null;        // table de bruitages ouverte : { audio, layer, pads, editing }
     this.isPlaying    = false;
     this.masterVol    = 0.8;
     this.presets      = this._loadPresets();
@@ -581,7 +584,9 @@ class BlanketApp {
   async _loadCustomSounds() {
     try {
       const records = await this._db.getAll();
-      records.forEach(record => this._mountCustomSound(record));
+      // Les bruitages importés partagent la base ; ils n'ont pas de ligne ici.
+      records.filter(r => r.pad).forEach(record => this.pads.set(record.id, record));
+      records.filter(r => !r.pad).forEach(record => this._mountCustomSound(record));
     } catch (e) {
       console.warn('IndexedDB load failed:', e);
     }
@@ -1348,6 +1353,121 @@ class BlanketApp {
     });
   }
 
+  // ─── Table de bruitages ────────────────────────────
+
+  _openBoard() {
+    if (this._board) return;
+    let audio;
+    try {
+      audio = new SoundBoard({
+        volume: percentToVolume(this.ui.boardVolume),
+        onState: (id, playing) => this._board?.buttons.get(id)?.classList.toggle('playing', playing),
+      });
+    } catch (_) { this._snack(t('audioUnavailable')); return; }
+    BOARD_EFFECTS.forEach(({ id }) => audio.add(id));
+    this.pads.forEach(({ id, blob }) => audio.add(id, blob));
+
+    const board = this._board = { audio, buttons: new Map(), grid: null, edit: null, editing: false };
+    this._screen('soundboard', body => {
+      board.grid = h('div.board-grid');
+      const slider = h('input.m3-slider', {
+        type: 'range', min: '0', max: '100', value: String(this.ui.boardVolume), 'aria-label': t('boardVolume'),
+      });
+      const paint = value => slider.setAttribute('aria-valuetext', `${value} %`);
+      paint(this.ui.boardVolume);
+      board.edit = h('button.text-button.pressable', {
+        onclick: () => { board.editing = !board.editing; this._renderBoard(); },
+      });
+      body.append(
+        h('div.board-head', {}, h('p.help-intro', {}, t('boardHint')), board.edit),
+        board.grid,
+        h('div.board-foot', {},
+          h('label.board-volume', {}, icon('volume_up'), slider),
+          h('button.tonal-button.pressable', { onclick: () => { audio.stopAll(); this._haptic('confirm'); } },
+            icon('stop'), t('boardStopAll'))));
+      bindSlider(slider, {
+        onInput: value => { audio.setVolume(percentToVolume(value)); this.ui.boardVolume = value; paint(value); },
+        onCommit: () => this._saveUi(),
+      });
+      this._renderBoard();
+    }, { onClose: () => { this._board = null; audio.close(); } });
+  }
+
+  _renderBoard() {
+    const board = this._board;
+    if (!board) return;
+    if (!this.pads.size) board.editing = false;
+    board.buttons.clear();
+    const pad = (id, title, iconName, own) => {
+      const button = h('button.board-pad.pressable' + (own ? '.own' : ''), {
+        disabled: board.editing && !own,
+        onclick: () => (board.editing ? this._padMenu(id, button) : this._pressPad(id, title)),
+      }, icon(iconName), h('span.board-name', {}, title), board.editing && own && icon('edit'));
+      button.classList.toggle('playing', board.audio.voices.has(id));
+      board.buttons.set(id, button);
+      return button;
+    };
+    board.grid.replaceChildren(
+      ...BOARD_EFFECTS.map(e => pad(e.id, t('fx.' + e.id), e.icon, false)),
+      ...[...this.pads.values()].map(p => pad(p.id, p.name, p.icon, true)),
+      h('button.board-pad.add.pressable', { onclick: () => $('boardFile').click() },
+        icon('add'), h('span.board-name', {}, t('boardAdd'))));
+    board.edit.classList.toggle('hidden', !this.pads.size);
+    board.edit.textContent = t(board.editing ? 'boardDone' : 'boardEdit');
+  }
+
+  _pressPad(id, title) {
+    this._haptic('tick');
+    this._board.audio.press(id).catch(() => this._snack(t('couldntLoad', { name: title })));
+  }
+
+  async _addPads(files) {
+    for (const [i, file] of files.entries()) {
+      const record = {
+        id: `pad_${Date.now()}_${i}`, pad: true, blob: file, icon: 'music_note',
+        name: cleanFileName(file.name).slice(0, 40),
+      };
+      try { await this._db.add(record); }
+      catch (_) { this._snack(t('couldNotSave')); break; }
+      this.pads.set(record.id, record);
+      this._board?.audio.add(record.id, file);
+    }
+    this._renderBoard();
+  }
+
+  _padMenu(id, anchor) {
+    const record = this.pads.get(id);
+    const save = changes => {
+      Object.assign(record, changes);
+      this._db.put(record).catch(() => this._snack(t('couldNotSaveChanges')));
+      this._renderBoard();
+    };
+    this._menu(anchor, [
+      { icon: 'edit', label: t('rename'), action: () => this._textDialog({
+        title: t('renameSound'), label: t('displayName'), value: record.name, onSave: name => save({ name }),
+      }) },
+      { icon: 'palette', label: t('changeIcon'), action: () => {
+        let chosen = record.icon;
+        this._dialog({
+          title: t('changeIcon'),
+          body: [this._iconGrid(chosen, v => { chosen = v; })],
+          actions: [{ label: t('cancel') }, { label: t('save'), onClick: () => save({ icon: chosen }) }],
+        });
+      } },
+      { icon: 'delete', label: t('delete'), danger: true, action: () => this._dialog({
+        icon: 'delete',
+        title: t('deleteSoundQ'),
+        body: [h('p.dialog-body', {}, t('boardDeleteBody', { name: record.name }))],
+        actions: [{ label: t('cancel') }, { label: t('delete'), danger: true, onClick: () => {
+          this.pads.delete(id);
+          this._board?.audio.remove(id);
+          this._db.remove(id).catch(() => this._snack(t('couldNotSaveChanges')));
+          this._renderBoard();
+        } }],
+      }) },
+    ]);
+  }
+
   // ─── Paramètres ────────────────────────────────────
 
   _openSettings() {
@@ -1496,6 +1616,7 @@ class BlanketApp {
       ['library_music', 'save'],
       ['bedtime',       'timer'],
       ['audio_file',    'import'],
+      ['apps',          'board'],
       ['lock',          'night'],
       ['battery_alert', 'battery'],
       ['eco',           'oled'],
@@ -1751,13 +1872,13 @@ class BlanketApp {
   }
 
   /** titleKey : clé i18n du titre ; l'écran se reconstruit si la langue change. */
-  _screen(titleKey, build) {
+  _screen(titleKey, build, options = {}) {
     const body  = h('div.screen-body');
     const title = h('h1');
     const back  = h('button.icon-button.pressable', { onclick: () => layer.close() }, icon('arrow_back'));
     const screen = h('section.screen', { role: 'dialog' }, h('header.screen-bar', {}, back, title), body);
     body.addEventListener('scroll', () => screen.classList.toggle('scrolled', body.scrollTop > 4), { passive: true });
-    const layer = this._pushLayer(screen, { duration: 240 });
+    const layer = this._pushLayer(screen, { duration: 240, ...options });
     layer.rebuild = () => {
       title.textContent = t(titleKey);
       screen.setAttribute('aria-label', t(titleKey));
@@ -2026,6 +2147,7 @@ class BlanketApp {
 
   _attachEvents() {
     $('playBtn').addEventListener('click', () => this._togglePlay());
+    $('boardBtn').addEventListener('click', () => this._openBoard());
     $('timerBtn').addEventListener('click', () => this._openTimerSheet());
     $('mixerBtn').addEventListener('click', () => this._openMixerSheet());
     $('mixesBtn').addEventListener('click', () => this._openMixesSheet());
@@ -2055,6 +2177,12 @@ class BlanketApp {
     $('customSoundFile').addEventListener('change', e => {
       const file = e.target.files[0];
       if (file) { this._importDialog(file); e.target.value = ''; }
+    });
+
+    $('boardFile').addEventListener('change', e => {
+      const files = [...e.target.files];
+      e.target.value = '';
+      this._addPads(files);
     });
 
     // Barre d'application : grande tout en haut, compacte dès qu'on défile.
@@ -2095,6 +2223,7 @@ class BlanketApp {
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) {
         this._saveSettings();
+        this._board?.audio.rest();
       } else {
         if (this.isPlaying) {
           // Filet de sécurité : le système a pu suspendre le contexte pendant

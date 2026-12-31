@@ -12,6 +12,7 @@ const APP_FILES = [
   './style.css',
   './i18n.js',
   './audio-engine.js',
+  './soundboard.js',
   './app.js',
   './manifest.json',
   './fonts/material-symbols-rounded.woff2',

@@ -19,7 +19,7 @@ ASSETS   = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'assets')
 ANDROID  = os.path.join(ASSETS, 'public')
 CAP_CONF = os.path.join(ROOT, 'capacitor.config.json')
 
-WEB_FILES = ['index.html', 'style.css', 'i18n.js', 'audio-engine.js', 'app.js',
+WEB_FILES = ['index.html', 'style.css', 'i18n.js', 'audio-engine.js', 'soundboard.js', 'app.js',
              'manifest.json', 'sw.js']
 ASSET_DIRS = ['icons', 'fonts']
 

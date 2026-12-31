@@ -43,6 +43,9 @@
     <header class="top-app-bar" id="topBar">
       <div class="small-title">Blanket</div>
       <div class="app-actions">
+        <button class="icon-button pressable" id="boardBtn" data-i18n-label="soundboard">
+          <span class="icon">apps</span>
+        </button>
         <button class="icon-button pressable" id="timerBtn" data-i18n-label="sleepTimer">
           <span class="icon">bedtime</span>
         </button>
@@ -88,9 +91,11 @@
   </div>
 
   <input type="file" id="customSoundFile" accept="audio/*" hidden>
+  <input type="file" id="boardFile" accept="audio/*" multiple hidden>
 
   <script src="i18n.js"></script>
   <script src="audio-engine.js"></script>
+  <script src="soundboard.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

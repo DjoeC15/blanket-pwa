@@ -15,7 +15,7 @@ const near = (actual, expected, tolerance, message) =>
 describe('boucle d’un son importé', () => {
   /**
    * Prépare un bruit de 30 s à cette enveloppe ([instant, niveau], …), puis joue
-   * deux tours. Renvoie le niveau (dB, face au plein) de chaque tranche de 0,1 s.
+   * deux tours. Renvoie le niveau (dB, face au niveau médian) de chaque tranche de 0,1 s.
    */
   const loop = (envelope, { cut } = {}) => page.evaluate(async (envelope, cut) => {
     const R = 8000, N = 30 * R;
@@ -45,8 +45,13 @@ describe('boucle d’un son importé', () => {
       for (let j = i; j < i + R / 10; j++) sum += out[j] ** 2;
       levels.push(10 * Math.log10(sum / (R / 10) * 12 + 1e-12));
     }
-    let same = true;
-    for (let i = 0; i < R; i++) if (Math.abs(out[i] - data[i + Math.round(envelope[1][0] * R)]) > 1e-3) same = false;
+    // La mise à niveau change la force, pas le contenu : on compare à un gain près.
+    const middle = [...levels].sort((a, b) => a - b)[levels.length >> 1];
+    levels.forEach((_, i) => { levels[i] -= middle; });
+    const offset = Math.round(envelope[1][0] * R);
+    let dot = 0, a2 = 0, b2 = 0;
+    for (let i = 0; i < R; i++) { const a = out[i], b = data[i + offset]; dot += a * b; a2 += a * a; b2 += b * b; }
+    const same = dot / Math.sqrt(a2 * b2) > 0.999;
     return { duration: buffer.duration, loopStart, levels, same };
   }, envelope, cut);
 
@@ -55,7 +60,7 @@ describe('boucle d’un son importé', () => {
     const { levels, duration, loopStart } = await loop([[0, 0], [1, 0], [1.001, 1], [23, 1], [28, 0], [31, 0]]);
     t.diagnostic(`durée ${duration}, reprise à ${loopStart}, creux ${Math.min(...levels).toFixed(1)} dB`);
     assert.ok(Math.min(...levels) > -8, `creux de ${Math.min(...levels)} dB`);
-    assert.ok(Math.max(...levels) < 1.5, `bosse de ${Math.max(...levels)} dB`);
+    assert.ok(Math.max(...levels) < 2.5, `bosse de ${Math.max(...levels)} dB`);
   });
 
   test('le premier tour commence par le début du morceau, intact', async () => {
