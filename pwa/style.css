@@ -302,7 +302,7 @@ body.scrolled .top-app-bar h1 { opacity: 0; }
 .small-title { font-size: 22px; font-weight: 400; opacity: 0; transition: opacity 150ms linear; }
 body.scrolled .small-title { opacity: 1; }
 .app-actions { display: flex; }
-#timerBtn.running, #mixerBtn.tuned { color: var(--primary); }
+#timerBtn.running, #mixerBtn.tuned, #deckBtn.on { color: var(--primary); }
 
 /* ─── Now playing & filtres ───────────────────────────────────────── */
 
@@ -448,6 +448,38 @@ body.scrolled .small-title { opacity: 1; }
   text-align: left;
 }
 .add-row .icon-wrap { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%; border: 1px dashed var(--outline); }
+
+/* ─── Mode touches ────────────────────────────────────────────────────
+   Les mêmes lignes, en grosses touches façon Stream Deck. Ni curseur ni menu :
+   toute la touche ne fait qu'une chose, allumer ou éteindre. */
+
+.deck .sound-rows {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 10px;
+  padding: 0 8px;
+}
+.deck .sound-row {
+  min-width: 0;
+  min-height: 112px;
+  padding: 12px 6px 8px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  border-radius: 20px;
+  background: var(--surface-high);
+  transition: background 200ms var(--ease), color 200ms var(--ease);
+}
+.deck .sound-row.active { background: var(--primary); color: var(--on-primary); }
+.deck .sound-icon, .deck .sound-row.active .sound-icon { margin: 0; background: none; color: var(--primary); }
+.deck .sound-icon > .icon { font-size: 32px; }
+.deck .sound-row.active :is(.sound-icon, .volume-label, .spinner) { color: inherit; }
+.deck .sound-content { width: 100%; padding: 0; }
+.deck .sound-name { font-size: 14px; line-height: 18px; text-align: center; }
+.deck .volume-label { padding: 0; }
+.deck .sound-row:not(.active) .volume-label { visibility: hidden; }
+.deck :is(.sound-row .m3-slider, .row-more) { display: none; }
 
 /* ─── Slider M3 expressif ─────────────────────────────────────────── */
 

@@ -73,7 +73,7 @@ const TIMER_FADE_MS = 60 * 1000;
 const DEFAULT_UI = {
   boardVolume: 70,             // table de bruitages, en % de curseur
   mode: 'dark', palette: 'navy', black: false, haptics: true, lang: 'system', seenHelp: false,
-  timerMinutes: 30, timerFade: true,
+  timerMinutes: 30, timerFade: true, deck: false,
 };
 
 // ─── Petits utilitaires DOM ──────────────────────────────────────────────────
@@ -1750,6 +1750,10 @@ class BlanketApp {
     d.dataset.mode    = this.ui.mode;
     d.dataset.palette = this.ui.palette;
     if (this.ui.black) d.dataset.black = ''; else delete d.dataset.black;
+    // Mode touches : les mêmes lignes de sons, dessinées en grille (voir .deck).
+    $('soundGroups').classList.toggle('deck', this.ui.deck);
+    $('deckBtn').classList.toggle('on', this.ui.deck);
+    $('deckBtn').setAttribute('aria-pressed', String(this.ui.deck));
     this._syncSystemBars();
   }
 
@@ -2235,13 +2239,14 @@ class BlanketApp {
 
   _attachEvents() {
     $('playBtn').addEventListener('click', () => this._togglePlay());
-    $('boardBtn').addEventListener('click', () => this._openBoard());
+    $('deckBtn').addEventListener('click', () => { this._setUi({ deck: !this.ui.deck }); this._haptic('tick'); });
     $('timerBtn').addEventListener('click', () => this._openTimerSheet());
     $('mixerBtn').addEventListener('click', () => this._openMixerSheet());
     $('mixesBtn').addEventListener('click', () => this._openMixesSheet());
     $('moreBtn').addEventListener('click', e => this._menu(e.currentTarget, [
       { icon: 'settings',   label: t('settings'),    action: () => this._openSettings() },
       { icon: 'audio_file', label: t('importSound'), action: () => this._pickFile() },
+      { icon: 'celebration', label: t('soundboard'), action: () => this._openBoard() },
       { icon: 'help',       label: t('howToUse'),    action: () => this._openHelp() },
       { icon: 'info',       label: t('about'),       action: () => this._about() },
     ]));

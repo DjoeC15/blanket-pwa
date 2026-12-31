@@ -95,7 +95,7 @@ describe('graves d’un son importé', () => {
 
 describe('table de bruitages', () => {
   const open = async () => {
-    await page.evaluate(() => document.getElementById('boardBtn').click());
+    await page.evaluate(() => app._openBoard());
     await page.settle();
     await page.evaluate(() => Promise.all(app._board.audio.buffers.values()));
   };
