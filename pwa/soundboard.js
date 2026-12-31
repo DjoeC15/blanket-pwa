@@ -15,6 +15,8 @@ const BOARD_MAX_SECONDS = 60;
 const BOARD_LONG_SECONDS = 5;
 const BOARD_RMS  = 10 ** (-18 / 20);
 const BOARD_PEAK = 0.9;
+// Début d'un son importé plus faible que ça, sous son passage le plus fort : sauté.
+const BOARD_QUIET_DB = -18;
 
 const BOARD_EFFECTS = [
   { id: 'ding',     icon: 'notifications' },
@@ -122,6 +124,27 @@ const synthEffect = (() => {
   };
 })();
 
+/**
+ * Où commencer un son importé, en échantillons : une chanson s'ouvre souvent sur
+ * plusieurs secondes presque muettes, et l'appui semblerait sans effet.
+ * Seule la première minute compte : une intro douce n'est pas jugée sur le refrain.
+ */
+function audibleStart(buffer) {
+  const W = Math.max(1, Math.round(buffer.sampleRate * 0.05));
+  const end = Math.min(buffer.length, Math.floor(BOARD_MAX_SECONDS * buffer.sampleRate));
+  const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
+  const powers = [];
+  for (let i = 0; i + W <= end; i += W) {
+    let sum = 0;
+    for (const data of channels) for (let j = i; j < i + W; j++) sum += data[j] ** 2;
+    powers.push(sum);
+  }
+  const top = powers.reduce((a, b) => Math.max(a, b), 0);
+  const first = powers.findIndex(p => p >= top * 10 ** (BOARD_QUIET_DB / 10));
+  // Une fenêtre de marge, pour garder l'attaque entière.
+  return Math.max(0, first - 1) * W;
+}
+
 /** Même force pour tous les effets, sans jamais dépasser le maximum. */
 function levelEffect(buffer) {
   const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
@@ -191,11 +214,15 @@ class SoundBoard {
       return levelEffect(buffer);
     }
     const decoded = await this.ctx.decodeAudioData(await blob.arrayBuffer());
-    const length = Math.min(decoded.length, Math.floor(BOARD_MAX_SECONDS * decoded.sampleRate));
+    const start  = audibleStart(decoded);
+    const length = Math.min(decoded.length - start, Math.floor(BOARD_MAX_SECONDS * decoded.sampleRate));
     if (length === decoded.length) return levelEffect(decoded);
     const cut = this.ctx.createBuffer(decoded.numberOfChannels, length, decoded.sampleRate);
     for (let c = 0; c < decoded.numberOfChannels; c++) {
-      cut.copyToChannel(decoded.getChannelData(c).subarray(0, length), c);
+      const data = decoded.getChannelData(c).subarray(start, start + length);
+      const fade = start ? Math.min(length, Math.round(0.01 * decoded.sampleRate)) : 0;   // pas de clic à la coupe
+      for (let i = 0; i < fade; i++) data[i] *= i / fade;
+      cut.copyToChannel(data, c);
     }
     return levelEffect(cut);
   }

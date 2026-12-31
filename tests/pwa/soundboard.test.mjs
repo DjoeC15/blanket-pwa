@@ -249,6 +249,37 @@ describe('table de bruitages', () => {
     assert.deepEqual([name, iconName, played], ['Mon piano', 'piano', true]);
   });
 
+  test('le début presque silencieux d’un son importé est sauté', async () => {
+    /** Son de 440 Hz ; `steps` : ([jusqu'à, amplitude], …). Rend la durée gardée et le niveau du début. */
+    const load = steps => page.evaluate(async steps => {
+      const R = 8000, n = steps.at(-1)[0] * R, view = new DataView(new ArrayBuffer(44 + n * 2));
+      const text = (at, s) => [...s].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+      text(0, 'RIFF'); view.setUint32(4, 36 + n * 2, true); text(8, 'WAVEfmt ');
+      view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+      view.setUint32(24, R, true); view.setUint32(28, R * 2, true);
+      view.setUint16(32, 2, true); view.setUint16(34, 16, true); text(36, 'data'); view.setUint32(40, n * 2, true);
+      for (let i = 0; i < n; i++) {
+        const amplitude = steps.find(([until]) => i / R < until)[1];
+        view.setInt16(44 + i * 2, 32767 * amplitude * Math.sin(i * 2 * Math.PI * 440 / R), true);
+      }
+      const board = new SoundBoard();
+      const buffer = await board._load('x', new Blob([view.buffer]));
+      board.close();
+      const data = buffer.getChannelData(0).subarray(0, buffer.sampleRate / 5);
+      return { seconds: buffer.duration, first: Math.abs(data[0]), start: data.reduce((m, v) => Math.max(m, Math.abs(v)), 0) };
+    }, steps);
+
+    const song = await load([[4, 0.005], [9, 0.03], [20, 0.5]]);
+    assert.ok(Math.abs(song.seconds - 11) < 0.15, `${song.seconds} s gardées`);
+    assert.ok(song.start > 0.1, 'le son s’entend dès l’appui');
+    assert.ok(song.first < 0.01, 'sans clic à la coupe');
+    // Une intro douce mais audible n'est pas un silence.
+    assert.ok(Math.abs((await load([[3, 0.1], [6, 0.5]])).seconds - 6) < 0.05);
+    // La minute gardée se compte après la coupe.
+    assert.ok(Math.abs((await load([[9, 0.005], [75, 0.5]])).seconds - 60) < 0.05);
+    assert.ok(Math.abs((await load([[2, 0]])).seconds - 2) < 0.05, 'un fichier muet ne casse rien');
+  });
+
   test('un fichier illisible prévient ; quitter la table libère le contexte', async () => {
     await open();
     await page.evaluate(async () => {
