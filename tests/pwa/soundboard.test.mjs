@@ -52,6 +52,47 @@ describe('mise à niveau d’un son importé', () => {
   });
 });
 
+describe('graves d’un son importé', () => {
+  /** Mélange de sinus [fréquence, amplitude] ; écart en dB, par fréquence, dû à `_softenBass`. */
+  const soften = (tones, viaImport = false) => page.evaluate(async (tones, viaImport) => {
+    const engine = new AudioEngine();
+    await engine.ensureContext();
+    const R = engine.ctx.sampleRate, N = 6 * R;
+    const source = new OfflineAudioContext(1, 1, R).createBuffer(1, N, R);
+    const input = source.getChannelData(0);
+    for (let i = 0; i < N; i++) for (const [f, a] of tones) input[i] += a * Math.sin(2 * Math.PI * f * i / R);
+    const level = (data, f) => {
+      let re = 0, im = 0;
+      for (let i = 2 * R; i < 4 * R; i++) {
+        re += data[i] * Math.cos(2 * Math.PI * f * i / R);
+        im += data[i] * Math.sin(2 * Math.PI * f * i / R);
+      }
+      return 10 * Math.log10(re * re + im * im + 1e-20);
+    };
+    const before = tones.map(([f]) => level(input, f));
+    const output = (viaImport ? (await engine._process(source, 600, true)).buffer : engine._softenBass(source)).getChannelData(0);
+    await engine.ctx.close();
+    return tones.map(([f], i) => level(output, f) - before[i]);
+  }, tones, viaImport);
+
+  test('des graves envahissants baissent, le reste ne bouge pas', async t => {
+    const [bass, voice, treble] = await soften([[80, 0.3], [1500, 0.1], [5000, 0.05]]);
+    t.diagnostic(`80 Hz ${bass.toFixed(1)} dB, 1,5 kHz ${voice.toFixed(1)}, 5 kHz ${treble.toFixed(1)}`);
+    assert.ok(bass < -9 && bass > -12.5);
+    assert.ok(Math.abs(voice) < 0.5 && Math.abs(treble) < 0.5);
+  });
+
+  test('un son déjà léger en graves reste intact', async () => {
+    (await soften([[80, 0.02], [1500, 0.1]])).forEach(db => assert.ok(Math.abs(db) < 0.01));
+    (await soften([[80, 0]])).forEach(db => assert.ok(Number.isFinite(db)));
+  });
+
+  test('appliqué à l’import, sans remonter le reste', async () => {
+    const [bass, voice] = await soften([[80, 0.3], [1500, 0.1]], true);
+    assert.ok(bass - voice < -9, `${(bass - voice).toFixed(1)} dB`);
+  });
+});
+
 describe('table de bruitages', () => {
   const open = async () => {
     await page.evaluate(() => document.getElementById('boardBtn').click());

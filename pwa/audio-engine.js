@@ -59,6 +59,13 @@ const LEVEL_RATIO = 0.7;               // part des écarts de niveau supprimée
 const LEVEL_RANGE_DB = [-15, 12];      // baisse et hausse maximales
 const LEVEL_WINDOW_SECONDS = 2;
 
+// Les graves d'une chanson dépassent de loin ceux des ambiances : ils couvrent la
+// pluie, et une petite enceinte peut baisser tout le son pour les encaisser. On les
+// ramène à la part qu'ils ont dans la pluie, sans dépasser BASS_MAX_CUT_DB.
+const BASS_FREQUENCY = 300;
+const BASS_SHARE_DB = -9;              // graves par rapport au reste du son
+const BASS_MAX_CUT_DB = -12;
+
 // Fondu au démarrage / à l'arrêt d'un son, pour éviter les clics.
 const FADE_SECONDS = 0.25;
 
@@ -122,7 +129,7 @@ const PAN_MAKEUP = Math.SQRT2;
 // Version du format de cache PCM. À incrémenter si l'une des constantes
 // ci-dessus, le down-mix ou le format de clé changent : les entrées d'une
 // autre version sont purgées à l'ouverture du cache.
-const PCM_CACHE_VERSION = 4;
+const PCM_CACHE_VERSION = 5;
 
 /**
  * Sortie audio.
@@ -677,7 +684,7 @@ class AudioEngine {
 
     const rendered = await off.startRendering();
     return song
-      ? this._prepareLoop(this._level(rendered), trimming)
+      ? this._prepareLoop(this._softenBass(this._level(rendered)), trimming)
       : { buffer: this._foldLoop(rendered, crossfade), loopStart: 0 };
   }
 
@@ -720,6 +727,47 @@ class AudioEngine {
       const at = Math.max(0, i / W - 0.5), k = Math.min(gains.length - 1, Math.floor(at));
       const next = gains[Math.min(gains.length - 1, k + 1)];
       data[i] *= scale * (gains[k] + (next - gains[k]) * (at - k));
+    }
+    return buffer;
+  }
+
+  /**
+   * Baisse les graves d'un son importé, seulement s'ils sont envahissants
+   * (modifie le buffer). Fait après _level, sinon il remonterait tout le reste.
+   */
+  _softenBass(buffer) {
+    const data = buffer.getChannelData(0);
+    const rate = buffer.sampleRate;
+
+    // Part des graves, isolés par deux passe-bas simples à la suite.
+    const k = 1 - Math.exp(-2 * Math.PI * BASS_FREQUENCY / rate);
+    let one = 0, two = 0, low = 0, total = 0;
+    for (const x of data) {
+      one += k * (x - one);
+      two += k * (one - two);
+      low += two * two;
+      total += x * x;
+    }
+    const share = 10 * Math.log10((low + 1e-12) / (Math.max(0, total - low) + 1e-12));
+    const cut = Math.max(BASS_MAX_CUT_DB, BASS_SHARE_DB - share);
+    if (cut >= 0) return buffer;
+
+    // Filtre « low shelf » (Audio EQ Cookbook), le même que celui de Web Audio.
+    // Calculé sur place : un second rendu doublerait la mémoire d'une chanson.
+    const A = 10 ** (cut / 40), w = 2 * Math.PI * BASS_FREQUENCY / rate;
+    const cos = Math.cos(w), slope = 2 * Math.sqrt(A) * Math.sin(w) / Math.SQRT2;
+    const a0 = (A + 1) + (A - 1) * cos + slope;
+    const b0 = A * ((A + 1) - (A - 1) * cos + slope) / a0;
+    const b1 = 2 * A * ((A - 1) - (A + 1) * cos) / a0;
+    const b2 = A * ((A + 1) - (A - 1) * cos - slope) / a0;
+    const a1 = -2 * ((A - 1) + (A + 1) * cos) / a0;
+    const a2 = ((A + 1) + (A - 1) * cos - slope) / a0;
+    let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    for (let i = 0; i < data.length; i++) {
+      const x = data[i];
+      const y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+      x2 = x1; x1 = x; y2 = y1; y1 = y;
+      data[i] = y;
     }
     return buffer;
   }
